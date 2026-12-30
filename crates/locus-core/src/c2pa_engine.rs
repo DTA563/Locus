@@ -398,10 +398,9 @@ pub fn verify_asset(
         report.redaction_verified = true;
 
         // Bind public expected hash strictly to validated parent claim H_a.
-        if geo.expected_hash_hex.to_ascii_lowercase()
-            != commitments
-                .location_commitment_sha256
-                .to_ascii_lowercase()
+        if !geo
+            .expected_hash_hex
+            .eq_ignore_ascii_case(&commitments.location_commitment_sha256)
         {
             report.geo_proof_valid = Some(false);
             report.failures.push(format!(
@@ -507,11 +506,9 @@ pub fn verify_with_sidecar(
     }
 
     if let Some(geo) = &sidecar.geo_radius_proof {
-        if geo.expected_hash_hex.to_ascii_lowercase()
-            != sidecar
-                .commitments
-                .location_commitment_sha256
-                .to_ascii_lowercase()
+        if !geo
+            .expected_hash_hex
+            .eq_ignore_ascii_case(&sidecar.commitments.location_commitment_sha256)
         {
             report.geo_proof_valid = Some(false);
             report

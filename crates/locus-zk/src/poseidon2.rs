@@ -48,8 +48,11 @@ fn matrix_multiplication_4x4(input: &mut [Fr; 4]) {
 
 fn internal_m_multiplication(input: &mut [Fr; 4]) {
     let sum = input[0] + input[1] + input[2] + input[3];
-    for i in 0..4 {
-        input[i] = input[i] * POSEIDON2_CONFIG.internal_matrix_diagonal[i] + sum;
+    for (val, diag) in input
+        .iter_mut()
+        .zip(POSEIDON2_CONFIG.internal_matrix_diagonal.iter())
+    {
+        *val = *val * *diag + sum;
     }
 }
 
@@ -113,16 +116,16 @@ pub fn merkle_hash(left: Fr, right: Fr) -> Fr {
 /// Computes the 16-leaf binary Poseidon2 Merkle root matching `circuits/pixel_edit`.
 pub fn merkle_root_16(leaves: &[Fr; 16]) -> Fr {
     let mut l1 = [Fr::from(0u64); 8];
-    for i in 0..8 {
-        l1[i] = merkle_hash(leaves[i * 2], leaves[i * 2 + 1]);
+    for (slot, [left, right]) in l1.iter_mut().zip(leaves.as_chunks::<2>().0.iter()) {
+        *slot = merkle_hash(*left, *right);
     }
     let mut l2 = [Fr::from(0u64); 4];
-    for i in 0..4 {
-        l2[i] = merkle_hash(l1[i * 2], l1[i * 2 + 1]);
+    for (slot, [left, right]) in l2.iter_mut().zip(l1.as_chunks::<2>().0.iter()) {
+        *slot = merkle_hash(*left, *right);
     }
     let mut l3 = [Fr::from(0u64); 2];
-    for i in 0..2 {
-        l3[i] = merkle_hash(l2[i * 2], l2[i * 2 + 1]);
+    for (slot, [left, right]) in l3.iter_mut().zip(l2.as_chunks::<2>().0.iter()) {
+        *slot = merkle_hash(*left, *right);
     }
     merkle_hash(l3[0], l3[1])
 }

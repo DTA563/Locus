@@ -181,9 +181,8 @@ impl ZkProofVerifier for NodeBbVerifier {
                 assertion.public_inputs.len()
             )));
         }
-        if assertion.public_inputs[0].to_ascii_lowercase() != assertion.orig_root.to_ascii_lowercase()
-            || assertion.public_inputs[1].to_ascii_lowercase()
-                != assertion.edit_root.to_ascii_lowercase()
+        if !assertion.public_inputs[0].eq_ignore_ascii_case(&assertion.orig_root)
+            || !assertion.public_inputs[1].eq_ignore_ascii_case(&assertion.edit_root)
         {
             return Err(LocusError::ProofHashMismatch(
                 "pixel_edit public root inputs do not match assertion".to_string(),
