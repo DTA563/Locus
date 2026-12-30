@@ -1,0 +1,10 @@
+[package]
+name = "locus-zk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Integer ECEF helpers, witness builders, and Noir ZK prover/verifier wrappers for Locus."
+
+[dependencies]
+locus-core = { path = "../locus-core" }

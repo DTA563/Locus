@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/locus-core",
+    "crates/locus-zk",
+    "crates/locus-ffi",
+    "crates/locus-wasm",
+    "services/attest-ca",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/DTA563/Locus"

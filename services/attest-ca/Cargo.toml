@@ -1,0 +1,10 @@
+[package]
+name = "attest-ca"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Stateless off-device hardware attestation verifier and short-lived X.509 C2PA cert issuer."
+
+[dependencies]
+locus-core = { path = "../../crates/locus-core" }

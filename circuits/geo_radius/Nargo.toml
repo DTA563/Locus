@@ -1,0 +1,7 @@
+[package]
+name = "geo_radius"
+type = "bin"
+authors = ["Abe David"]
+compiler_version = ">=0.36.0"
+
+[dependencies]
