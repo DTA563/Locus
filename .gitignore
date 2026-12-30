@@ -4,6 +4,8 @@
 
 # Noir / ZK witnesses and artifacts
 circuits/*/target/
+circuits/target/
+circuits/node_modules/
 circuits/**/Prover.toml
 *.gz
 *.pw
