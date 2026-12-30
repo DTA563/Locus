@@ -1,0 +1,40 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Noir / ZK witnesses and artifacts
+circuits/*/target/
+circuits/**/Prover.toml
+*.gz
+*.pw
+
+# WASM / Node / Web
+node_modules/
+dist/
+.vite/
+pkg/
+*.tsbuildinfo
+
+# Mobile / Flutter / Android / iOS
+apps/mobile/build/
+apps/mobile/.dart_tool/
+apps/mobile/.flutter-plugins*
+*.keystore
+*.jks
+*.p12
+*.mobileprovision
+
+# Secrets and local databases
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+
+# OS and IDE
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
