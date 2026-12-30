@@ -1,0 +1,10 @@
+# Skill: Playwright Web Verifier QA (`apps/web-verifier/`)
+
+## When to Use
+Running E2E, adversarial, accessibility, and contrast verification on the Web Verifier using `@playwright/mcp`.
+
+## Verification Checklist
+1. **Accessibility-First Selectors:** Drive the UI using ARIA roles and accessibility snapshots—avoid brittle CSS class selectors.
+2. **Adversarial Matrix:** Upload every fixture in `fixtures/adversarial/` and assert the exact expected verdict (`VERIFIED`, `CAUTION`, `FAILED`).
+3. **Zero-Telemetry Assertion:** Attach a network request listener before uploading a file and assert **zero** outbound HTTP/WebSocket requests are fired during verification.
+4. **Contrast & Transparency Check:** Re-run the verdict card check with `reducedTransparency` / `forcedColors` emulation enabled and verify all text remains legible.
