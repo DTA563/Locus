@@ -4,7 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Integer ECEF helpers, witness builders, and Noir ZK prover/verifier wrappers for Locus."
+description = "Integer ECEF helpers, Poseidon2 tile Merkle tree, witness builders, and Noir verifiers for Locus."
 
 [dependencies]
+ark-bn254 = "0.5"
+ark-ff = "0.5"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 locus-core = { path = "../locus-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+locus-core = { path = "../locus-core", features = ["test-pki"] }
