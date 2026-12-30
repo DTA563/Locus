@@ -1,0 +1,16 @@
+{
+  "name": "locus-circuits",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Noir circuit compilation, execution, and Barretenberg UltraHonk harness for Locus.",
+  "scripts": {
+    "test": "node scripts/test-circuits.mjs",
+    "prove": "node scripts/prove-verify.mjs"
+  },
+  "dependencies": {
+    "@aztec/bb.js": "5.3.0",
+    "@noir-lang/noir_js": "1.1.0",
+    "@noir-lang/noir_wasm": "1.1.0"
+  }
+}
