@@ -1,43 +1,37 @@
 //! WebAssembly bindings exposing local, zero-telemetry, fail-closed Locus
 //! verification to the browser Web Worker (`apps/web-verifier/`).
 //!
-//! Verification runs in three fail-closed stages:
-//! 1. `prepare_verification` (or `prepare_sidecar_verification`): validates the
-//!    C2PA v2 `Context` chain, CRL revocation status, soft-redaction
-//!    completeness, parent-claim commitment binding, public-input consistency,
-//!    BN254 Poseidon2 tile Merkle root `M_edit`, and pinned VK SHA-256 digests.
-//! 2. Browser Web Worker: runs single-threaded `@aztec/bb.js` UltraHonk proof
+//! Verification runs in three fail-closed stages, delegating all C2PA v2 trust,
+//! RFC 3161 `sigTst` validation, COSE `x5chain` leaf serial CRL checks,
+//! `parentOf` lineage enforcement, redaction completeness, canonical BN254 `Fr`
+//! comparisons, and pinned VK enforcement directly to `locus-core` and `locus-zk`:
+//! 1. `prepare_verification` (or `prepare_sidecar_verification`): runs
+//!    `locus_core::verify_asset_with_tsa_anchor` / `verify_with_sidecar` with a
+//!    capturing `ZkProofVerifier` that validates public inputs, checks the
+//!    pinned VK, recomputes `M_edit`, and queues UltraHonk proof tasks while
+//!    keeping `report.verdict == Verdict::Failed`.
+//! 2. Browser Web Worker: runs single-threaded `@aztec/bb.js` UltraHonk
 //!    verification inside `try/catch` (fail-closed) using locally bundled CRS
-//!    assets and pinned VK bytes.
+//!    assets and the pinned VK bytes.
 //! 3. `finalize_verification`: combines Stage 1 and Stage 2 results fail-closed
 //!    into the final `VerificationReport`.
 
-use std::io::Cursor;
+use std::cell::RefCell;
 
-use ark_bn254::Fr;
-use ark_ff::{BigInteger256, PrimeField};
-use c2pa::{validation_results::ValidationState, Manifest, Reader};
 use locus_core::{
-    build_context, CaptureCommitments, CrlSnapshot, GeoRadiusAssertion, LocusError,
-    LocusProofSidecar, PixelEditAssertion, PrivacyMode, TsaStatus, Verdict, VerificationReport,
-    ASSERTION_CAPTURE_COMMITMENTS, ASSERTION_RAW_LOCATION, ASSERTION_ZK_GEO_RADIUS,
-    ASSERTION_ZK_PIXEL_EDIT,
+    bn254_fr_eq, verify_asset_with_tsa_anchor, verify_with_sidecar, CrlSnapshot,
+    GeoRadiusAssertion, LocusError, LocusProofSidecar, PixelEditAssertion, TsaStatus, Verdict,
+    VerificationReport, ZkProofVerifier,
 };
-use locus_zk::compute_edited_tile_root;
+use locus_zk::{
+    compute_edited_tile_root, verify_pinned_vk, GEO_RADIUS_VK_SHA256_HEX, PIXEL_EDIT_VK_SHA256_HEX,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 
-/// Pinned SHA-256 digest of the compiled `geo_radius` UltraHonk verification key.
-pub const PINNED_GEO_RADIUS_VK_SHA256: &str =
-    "0aad1c101f3c31a7f5ad56865b60fdd1fdf8d5d272cf7e698e20b6f9d7d63feb";
-
-/// Pinned SHA-256 digest of the compiled `pixel_edit` UltraHonk verification key.
-/// Verified against `fixtures/adversarial/valid_cropped_blurred.jpg`.
-pub const PINNED_PIXEL_EDIT_VK_SHA256: &str =
-    "9a0a754a69540ec672c75f245295a58eb6d35d9054a4187676b36f1a0ab4fd3f";
-
 /// Serialized UltraHonk verification task handed to `@aztec/bb.js` in the Web Worker.
+/// Always carries the pinned VK bytes and pinned SHA-256 digest from `locus-zk`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZkVerifyTask {
     pub circuit: String,
@@ -108,16 +102,16 @@ pub fn verifier_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// Returns the pinned SHA-256 hex digest of the `geo_radius` UltraHonk VK.
+/// Returns the pinned SHA-256 hex digest of the `geo_radius` UltraHonk VK from `locus-zk`.
 #[wasm_bindgen]
 pub fn pinned_geo_vk_sha256() -> String {
-    PINNED_GEO_RADIUS_VK_SHA256.to_string()
+    GEO_RADIUS_VK_SHA256_HEX.to_string()
 }
 
-/// Returns the pinned SHA-256 hex digest of the `pixel_edit` UltraHonk VK.
+/// Returns the pinned SHA-256 hex digest of the `pixel_edit` UltraHonk VK from `locus-zk`.
 #[wasm_bindgen]
 pub fn pinned_pixel_edit_vk_sha256() -> String {
-    PINNED_PIXEL_EDIT_VK_SHA256.to_string()
+    PIXEL_EDIT_VK_SHA256_HEX.to_string()
 }
 
 /// Stage 1 entrypoint for embedded C2PA v2 verification inside the browser Web Worker.
@@ -178,33 +172,6 @@ pub fn finalize_verification(
     serde_json::to_string(&report).expect("VerificationReport serialization cannot fail")
 }
 
-/// Normalizes a certificate serial hex string for CRL matching.
-pub fn normalize_serial_hex(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .to_ascii_lowercase()
-        .trim_start_matches("0x")
-        .chars()
-        .filter(|c| *c != ':' && *c != ' ' && *c != '-')
-        .collect();
-    let trimmed = cleaned.trim_start_matches('0');
-    if trimmed.is_empty() && !cleaned.is_empty() {
-        "0".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn is_serial_revoked(crl: &CrlSnapshot, serial: &str) -> bool {
-    let needle = normalize_serial_hex(serial);
-    if needle.is_empty() {
-        return false;
-    }
-    crl.revoked_serials_hex
-        .iter()
-        .any(|s| normalize_serial_hex(s) == needle)
-}
-
 fn parse_crl(crl_json: &str) -> Result<CrlSnapshot, LocusError> {
     if crl_json.trim().is_empty() {
         return Ok(CrlSnapshot::default());
@@ -213,262 +180,14 @@ fn parse_crl(crl_json: &str) -> Result<CrlSnapshot, LocusError> {
         .map_err(|e| LocusError::InvalidInput(format!("invalid CRL JSON: {e}")))
 }
 
-/// Arbitrary-precision decimal string to lowercase hex conversion.
-/// Supports RFC 5280 certificate serials up to and beyond 20 bytes (160 bits).
-fn decimal_serial_to_hex(dec: &str) -> Option<String> {
-    let trimmed = dec.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut digits: Vec<u8> = trimmed.bytes().map(|b| b - b'0').collect();
-    let mut bytes_le: Vec<u8> = Vec::new();
-    while !digits.is_empty() {
-        let mut rem: u16 = 0;
-        let mut next: Vec<u8> = Vec::with_capacity(digits.len());
-        for d in digits {
-            let cur = rem * 10 + u16::from(d);
-            let q = cur / 256;
-            rem = cur % 256;
-            if !next.is_empty() || q != 0 {
-                next.push(q as u8);
-            }
-        }
-        bytes_le.push(rem as u8);
-        digits = next;
-    }
-    if bytes_le.is_empty() {
-        return Some("0".to_string());
-    }
-    bytes_le.reverse();
-    let h = hex::encode(bytes_le);
-    let stripped = h.trim_start_matches('0');
-    if stripped.is_empty() {
-        Some("0".to_string())
-    } else {
-        Some(stripped.to_string())
-    }
-}
-
-/// Extracts all validated COSE signing certificate serials (normalized hex)
-/// across every manifest in the validated manifest store.
-fn collect_validated_serials_hex(reader: &Reader) -> Vec<String> {
-    let mut serials = Vec::new();
-    for manifest in reader.iter_manifests() {
-        if let Some(raw_serial) = manifest
-            .signature_info()
-            .and_then(|s| s.cert_serial_number.as_deref())
-        {
-            if let Some(hex_serial) = decimal_serial_to_hex(raw_serial) {
-                if !serials.contains(&hex_serial) {
-                    serials.push(hex_serial);
-                }
-            }
-        }
-    }
-    serials
-}
-
-fn manifest_has_assertion_label(manifest: &Manifest, label: &str) -> bool {
-    manifest
-        .assertion_references()
-        .any(|r| r.url().contains(label))
-}
-
-fn collect_redacted_urls(reader: &Reader) -> Vec<String> {
-    let mut urls = Vec::new();
-    for manifest in reader.iter_manifests() {
-        if let Some(reds) = manifest.redactions() {
-            urls.extend(reds.iter().cloned());
-        }
-    }
-    urls
-}
-
-/// Returns true if any `org.locus.raw_location` assertion in the manifest store
-/// is unredacted (either missing from `redactions()` or payload still readable).
-fn store_has_unredacted_raw_location(reader: &Reader) -> bool {
-    let redacted_urls = collect_redacted_urls(reader);
-    for manifest in reader.iter_manifests() {
-        for r in manifest.assertion_references() {
-            let url = r.url();
-            if !url.contains(ASSERTION_RAW_LOCATION) {
-                continue;
-            }
-            if !redacted_urls.iter().any(|u| u == &url) {
-                return true;
-            }
-        }
-        // Also fail closed if the raw payload itself is still deserializable as any value.
-        if manifest
-            .find_assertion::<serde_json::Value>(ASSERTION_RAW_LOCATION)
-            .is_ok()
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn find_commitments_strict(reader: &Reader) -> Result<CaptureCommitments, LocusError> {
-    let active = reader
-        .active_manifest()
-        .ok_or_else(|| LocusError::InvalidManifest("missing active manifest".to_string()))?;
-
-    let total_manifests = reader.iter_manifests().count();
-    let has_parent_ingredient = active.ingredients().iter().any(|i| i.relationship() == &c2pa::Relationship::ParentOf);
-    let is_derived_or_update = total_manifests > 1 || has_parent_ingredient;
-
-    if is_derived_or_update {
-        // Reject parent-claim commitment shadowing on Update/Edit manifests.
-        if manifest_has_assertion_label(active, ASSERTION_CAPTURE_COMMITMENTS) {
-            return Err(LocusError::InvalidManifest(
-                "Update/Edit manifest attempts to shadow org.locus.capture_commitments".to_string(),
-            ));
-        }
-
-        let mut found: Option<CaptureCommitments> = None;
-
-        // First traverse validated parentOf ingredients.
-        for ing in active.ingredients() {
-            if ing.relationship() != &c2pa::Relationship::ParentOf {
-                continue;
-            }
-            if let Some(label) = ing.active_manifest() {
-                if let Some(parent) = reader.get_manifest(label) {
-                    if manifest_has_assertion_label(parent, ASSERTION_CAPTURE_COMMITMENTS) {
-                        let c = parent
-                            .find_assertion::<CaptureCommitments>(ASSERTION_CAPTURE_COMMITMENTS)
-                            .map_err(|e| {
-                                LocusError::InvalidManifest(format!(
-                                    "malformed parent capture_commitments: {e}"
-                                ))
-                            })?;
-                        if let Some(prev) = &found {
-                            if prev != &c {
-                                return Err(LocusError::InvalidManifest(
-                                    "conflicting org.locus.capture_commitments in parent lineage"
-                                        .to_string(),
-                                ));
-                            }
-                        } else {
-                            found = Some(c);
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(c) = found {
-            return Ok(c);
-        }
-
-        // Strict lineage rule: if a parentOf ingredient exists (Edit manifest),
-        // NEVER fall back to an unrestricted scan of iter_manifests().
-        if has_parent_ingredient {
-            return Err(LocusError::InvalidManifest(
-                "missing org.locus.capture_commitments in validated parentOf lineage".to_string(),
-            ));
-        }
-
-        // For C2PA Update Manifests (no parentOf ingredient), look strictly at
-        // non-active ancestor manifests in the validated store.
-        let active_label = active.label();
-        for manifest in reader.iter_manifests() {
-            if manifest.label() == active_label {
-                continue;
-            }
-            if manifest_has_assertion_label(manifest, ASSERTION_CAPTURE_COMMITMENTS) {
-                let c = manifest
-                    .find_assertion::<CaptureCommitments>(ASSERTION_CAPTURE_COMMITMENTS)
-                    .map_err(|e| {
-                        LocusError::InvalidManifest(format!(
-                            "malformed ancestor capture_commitments: {e}"
-                        ))
-                    })?;
-                if let Some(prev) = &found {
-                    if prev != &c {
-                        return Err(LocusError::InvalidManifest(
-                            "conflicting org.locus.capture_commitments in ancestor chain"
-                                .to_string(),
-                        ));
-                    }
-                } else {
-                    found = Some(c);
-                }
-            }
-        }
-
-        found.ok_or_else(|| {
-            LocusError::InvalidManifest(
-                "missing org.locus.capture_commitments in validated parent claim".to_string(),
-            )
-        })
-    } else {
-        if !manifest_has_assertion_label(active, ASSERTION_CAPTURE_COMMITMENTS) {
-            return Err(LocusError::InvalidManifest(
-                "missing org.locus.capture_commitments in capture claim".to_string(),
-            ));
-        }
-        active
-            .find_assertion::<CaptureCommitments>(ASSERTION_CAPTURE_COMMITMENTS)
-            .map_err(|e| {
-                LocusError::InvalidManifest(format!("malformed capture_commitments: {e}"))
-            })
-    }
-}
-
 fn parse_u64_hex_field(s: &str) -> Result<u64, LocusError> {
-    let trimmed = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let trimmed = s
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| s.trim().strip_prefix("0X"))
+        .unwrap_or_else(|| s.trim());
     u64::from_str_radix(trimmed, 16)
         .map_err(|e| LocusError::InvalidProof(format!("invalid public input field '{s}': {e}")))
-}
-
-fn parse_fr_hex(s: &str) -> Result<Fr, LocusError> {
-    let trimmed = s.trim().trim_start_matches("0x").trim_start_matches("0X");
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(LocusError::InvalidProof(format!(
-            "invalid hex field element '{s}'"
-        )));
-    }
-    let padded_hex = if trimmed.len() % 2 == 1 {
-        format!("0{trimmed}")
-    } else {
-        trimmed.to_string()
-    };
-    let bytes = hex::decode(&padded_hex)
-        .map_err(|e| LocusError::InvalidProof(format!("invalid hex field '{s}': {e}")))?;
-    if bytes.is_empty() || bytes.len() > 32 {
-        return Err(LocusError::InvalidProof(format!(
-            "field element byte length {} out of range (1..=32)",
-            bytes.len()
-        )));
-    }
-    let mut be32 = [0u8; 32];
-    be32[32 - bytes.len()..].copy_from_slice(&bytes);
-    let bi = BigInteger256::new([
-        u64::from_be_bytes(be32[24..32].try_into().expect("8-byte slice")),
-        u64::from_be_bytes(be32[16..24].try_into().expect("8-byte slice")),
-        u64::from_be_bytes(be32[8..16].try_into().expect("8-byte slice")),
-        u64::from_be_bytes(be32[0..8].try_into().expect("8-byte slice")),
-    ]);
-    // Reject non-canonical field elements >= BN254 Fr scalar field modulus.
-    Fr::from_bigint(bi).ok_or_else(|| {
-        LocusError::InvalidProof(format!(
-            "non-canonical BN254 Fr element (exceeds modulus): '{s}'"
-        ))
-    })
-}
-
-fn validate_vk_pin(vk_hex: &str, pinned_sha256: &str, circuit: &str) -> Result<String, LocusError> {
-    let vk_bytes = hex::decode(vk_hex.trim())
-        .map_err(|e| LocusError::InvalidProof(format!("{circuit} invalid vk_hex: {e}")))?;
-    let digest = hex::encode(Sha256::digest(&vk_bytes));
-    if !digest.eq_ignore_ascii_case(pinned_sha256) {
-        return Err(LocusError::InvalidProof(format!(
-            "{circuit} verification key does not match pinned VK (got {digest})"
-        )));
-    }
-    Ok(digest)
 }
 
 fn validate_geo_public_inputs(assertion: &GeoRadiusAssertion) -> Result<(), LocusError> {
@@ -514,8 +233,8 @@ fn validate_pixel_edit_public_inputs(assertion: &PixelEditAssertion) -> Result<(
             assertion.public_inputs.len()
         )));
     }
-    if parse_fr_hex(&assertion.public_inputs[0])? != parse_fr_hex(&assertion.orig_root)?
-        || parse_fr_hex(&assertion.public_inputs[1])? != parse_fr_hex(&assertion.edit_root)?
+    if !bn254_fr_eq(&assertion.public_inputs[0], &assertion.orig_root)?
+        || !bn254_fr_eq(&assertion.public_inputs[1], &assertion.edit_root)?
     {
         return Err(LocusError::ProofHashMismatch(
             "pixel_edit public root inputs do not match assertion".to_string(),
@@ -540,14 +259,6 @@ fn validate_pixel_edit_public_inputs(assertion: &PixelEditAssertion) -> Result<(
     Ok(())
 }
 
-fn detect_image_mime(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
-        "image/png"
-    } else {
-        "image/jpeg"
-    }
-}
-
 fn build_edit_summary(edit: &PixelEditAssertion) -> EditSummary {
     let [x1, y1, x2, y2] = edit.crop_box;
     let is_cropped = x1 != 0 || y1 != 0 || x2 != 4 || y2 != 4;
@@ -560,7 +271,124 @@ fn build_edit_summary(edit: &PixelEditAssertion) -> EditSummary {
     }
 }
 
+/// Capturing `ZkProofVerifier` used strictly inside Stage 1 (`prepare_*`).
+/// Validates public inputs, enforces pinned VKs from `locus-zk`, recomputes
+/// `M_edit`, and records proof tasks for Stage 2 (`@aztec/bb.js`).
+#[derive(Default)]
+struct CaptureZkVerifier {
+    geo_task: RefCell<Option<ZkVerifyTask>>,
+    pixel_edit_task: RefCell<Option<ZkVerifyTask>>,
+    geo_vk_pinned_match: RefCell<Option<bool>>,
+    pixel_edit_vk_pinned_match: RefCell<Option<bool>>,
+    geo_time_window: RefCell<Option<TimeWindow>>,
+    edit_summary: RefCell<Option<EditSummary>>,
+    computed_edit_root: RefCell<Option<String>>,
+}
+
+impl ZkProofVerifier for CaptureZkVerifier {
+    fn verify_geo_radius(&self, assertion: &GeoRadiusAssertion) -> Result<(), LocusError> {
+        *self.geo_time_window.borrow_mut() = Some(TimeWindow {
+            t_min: assertion.t_min,
+            t_max: assertion.t_max,
+        });
+        validate_geo_public_inputs(assertion)?;
+        match verify_pinned_vk("geo_radius", &assertion.vk_hex) {
+            Ok(pinned_vk_hex) => {
+                *self.geo_vk_pinned_match.borrow_mut() = Some(true);
+                *self.geo_task.borrow_mut() = Some(ZkVerifyTask {
+                    circuit: "geo_radius".to_string(),
+                    proof_hex: assertion.proof_hex.clone(),
+                    public_inputs: assertion.public_inputs.clone(),
+                    vk_hex: pinned_vk_hex.to_string(),
+                    vk_sha256: GEO_RADIUS_VK_SHA256_HEX.to_string(),
+                });
+                Ok(())
+            }
+            Err(e) => {
+                *self.geo_vk_pinned_match.borrow_mut() = Some(false);
+                Err(e)
+            }
+        }
+    }
+
+    fn verify_pixel_edit(&self, assertion: &PixelEditAssertion) -> Result<(), LocusError> {
+        *self.edit_summary.borrow_mut() = Some(build_edit_summary(assertion));
+        validate_pixel_edit_public_inputs(assertion)?;
+        match verify_pinned_vk("pixel_edit", &assertion.vk_hex) {
+            Ok(pinned_vk_hex) => {
+                *self.pixel_edit_vk_pinned_match.borrow_mut() = Some(true);
+                *self.pixel_edit_task.borrow_mut() = Some(ZkVerifyTask {
+                    circuit: "pixel_edit".to_string(),
+                    proof_hex: assertion.proof_hex.clone(),
+                    public_inputs: assertion.public_inputs.clone(),
+                    vk_hex: pinned_vk_hex.to_string(),
+                    vk_sha256: PIXEL_EDIT_VK_SHA256_HEX.to_string(),
+                });
+                Ok(())
+            }
+            Err(e) => {
+                *self.pixel_edit_vk_pinned_match.borrow_mut() = Some(false);
+                Err(e)
+            }
+        }
+    }
+
+    fn compute_image_tile_root(
+        &self,
+        image_bytes: &[u8],
+        blur_mask: &[bool; 16],
+        crop_box: [u32; 4],
+    ) -> Result<String, LocusError> {
+        let root = compute_edited_tile_root(image_bytes, blur_mask, crop_box)?;
+        *self.computed_edit_root.borrow_mut() = Some(root.clone());
+        Ok(root)
+    }
+}
+
+fn finalize_stage1(
+    mut prepared: PreparedVerification,
+    mut report: VerificationReport,
+    capture: CaptureZkVerifier,
+) -> PreparedVerification {
+    let geo_task = capture.geo_task.into_inner();
+    let pixel_edit_task = capture.pixel_edit_task.into_inner();
+    let has_tasks = geo_task.is_some() || pixel_edit_task.is_some();
+
+    // Never expose a positive verdict before Stage 2 UltraHonk verification completes.
+    let stage1_ok = report.failures.is_empty() && report.verdict != Verdict::Failed;
+    if geo_task.is_some() {
+        report.geo_proof_valid = None;
+    }
+    if pixel_edit_task.is_some() {
+        report.pixel_edit_proof_valid = None;
+    }
+    report.verdict = Verdict::Failed;
+
+    prepared.report = report;
+    prepared.geo_vk_pinned_match = capture.geo_vk_pinned_match.into_inner();
+    prepared.pixel_edit_vk_pinned_match = capture.pixel_edit_vk_pinned_match.into_inner();
+    prepared.geo_time_window = capture.geo_time_window.into_inner();
+    prepared.edit_summary = capture.edit_summary.into_inner();
+    prepared.computed_edit_root = capture.computed_edit_root.into_inner();
+
+    if stage1_ok {
+        prepared.geo_task = geo_task;
+        prepared.pixel_edit_task = pixel_edit_task;
+        prepared.ready_for_zk = has_tasks;
+        prepared.precheck_passed_no_zk = !has_tasks;
+    } else {
+        prepared.geo_task = None;
+        prepared.pixel_edit_task = None;
+        prepared.ready_for_zk = false;
+        prepared.precheck_passed_no_zk = false;
+    }
+
+    prepared
+}
+
 /// Core pure-Rust Stage 1 verifier for embedded C2PA v2 manifests.
+/// Delegates trust, RFC 3161 `sigTst`, `x5chain` leaf serial CRL, lineage,
+/// redaction, and canonical `Fr` checks directly to `locus_core`.
 pub fn prepare_verification_internal(
     image_bytes: &[u8],
     trust_anchor_pem: &str,
@@ -579,288 +407,11 @@ pub fn prepare_verification_internal(
         }
     };
 
-    let context = match build_context(trust_anchor_pem, None) {
-        Ok(c) => c,
-        Err(e) => {
-            prepared.report.failures.push(e.to_string());
-            return prepared;
-        }
-    };
+    let capture = CaptureZkVerifier::default();
+    let report =
+        verify_asset_with_tsa_anchor(image_bytes, trust_anchor_pem, None, &crl, &capture);
 
-    let mime = detect_image_mime(image_bytes);
-    let mut cursor = Cursor::new(image_bytes);
-    let reader = match Reader::from_shared_context(&context).with_stream(mime, &mut cursor) {
-        Ok(r) => r,
-        Err(e) => {
-            prepared
-                .report
-                .failures
-                .push(format!("C2PA manifest read failed: {e}"));
-            return prepared;
-        }
-    };
-
-    if reader.validation_state() != ValidationState::Trusted {
-        prepared.report.failures.push(format!(
-            "C2PA validation state is {:?}, expected Trusted",
-            reader.validation_state()
-        ));
-        return prepared;
-    }
-    prepared.report.c2pa_trusted = true;
-
-    let Some(active) = reader.active_manifest() else {
-        prepared
-            .report
-            .failures
-            .push("missing active manifest".to_string());
-        return prepared;
-    };
-
-    let commitments = match find_commitments_strict(&reader) {
-        Ok(c) => c,
-        Err(e) => {
-            prepared.report.failures.push(e.to_string());
-            return prepared;
-        }
-    };
-
-    let validated_serials = collect_validated_serials_hex(&reader);
-    if validated_serials.is_empty() {
-        prepared.report.failures.push(
-            "missing validated COSE signing certificate serial number in manifest chain"
-                .to_string(),
-        );
-        return prepared;
-    }
-    let active_serial = active
-        .signature_info()
-        .and_then(|s| s.cert_serial_number.as_deref())
-        .and_then(decimal_serial_to_hex)
-        .unwrap_or_else(|| validated_serials[0].clone());
-
-    prepared.report.tsa_status = commitments.tsa_status;
-    prepared.report.parent_location_hash_hex =
-        Some(commitments.location_commitment_sha256.clone());
-    prepared.report.parent_tile_merkle_root = Some(commitments.tile_merkle_root.clone());
-    prepared.report.cert_serial_hex = Some(active_serial);
-    prepared.tsa_timestamp_utc = commitments.tsa_timestamp_utc;
-    prepared.device_captured_at_utc = Some(commitments.captured_at_utc);
-
-    // Check EVERY validated signing certificate serial across the chain (active + ancestors),
-    // preventing a revoked parent capture key from hiding behind an unrevoked Edit/Update signer.
-    if let Some(revoked_serial) = validated_serials
-        .iter()
-        .find(|s| is_serial_revoked(&crl, s))
-    {
-        prepared.report.cert_revoked = true;
-        prepared
-            .report
-            .failures
-            .push(format!("signing certificate {revoked_serial} is revoked"));
-        return prepared;
-    }
-    if is_serial_revoked(&crl, &commitments.cert_serial_hex) {
-        prepared.report.cert_revoked = true;
-        prepared.report.failures.push(format!(
-            "signing certificate {} is revoked",
-            commitments.cert_serial_hex
-        ));
-        return prepared;
-    }
-
-    // Fail-closed assertion presence check by label/URL (not typed .ok()).
-    let has_geo_label = manifest_has_assertion_label(active, ASSERTION_ZK_GEO_RADIUS);
-    let has_edit_label = manifest_has_assertion_label(active, ASSERTION_ZK_PIXEL_EDIT);
-    let has_raw_unredacted = store_has_unredacted_raw_location(&reader);
-    let has_parent_of = active
-        .ingredients()
-        .iter()
-        .any(|i| i.relationship() == &c2pa::Relationship::ParentOf);
-    // In C2PA v2, both Update and Edit manifests carry a parentOf ingredient.
-    // An Edit manifest modifies pixels and therefore binds a new `c2pa.hash.data`
-    // assertion (or `c2pa.hash.bmff.*` / `c2pa.edited`), whereas a metadata-only
-    // Update manifest does NOT introduce a new data hash assertion.
-    let has_new_pixel_hash = manifest_has_assertion_label(active, "c2pa.hash.data")
-        || manifest_has_assertion_label(active, "c2pa.hash.bmff");
-
-    // Pixel-modifying Edit manifests MUST carry a valid pixel_edit ZK proof.
-    // Note: real RFC 3161 sigTst validation (verify_timestamp_trust=true) will be
-    // enforced on rebase onto fix/phase-1-security when regenerated fixtures carry sigTst.
-    if has_parent_of && has_new_pixel_hash && !has_edit_label {
-        prepared.report.pixel_edit_proof_valid = Some(false);
-        prepared.report.failures.push(
-            "Edit manifest with parentOf ingredient and new pixel hash is missing required org.locus.zk.pixel_edit proof"
-                .to_string(),
-        );
-        return prepared;
-    }
-
-    if has_geo_label {
-        let geo = match active.find_assertion::<GeoRadiusAssertion>(ASSERTION_ZK_GEO_RADIUS) {
-            Ok(g) => g,
-            Err(e) => {
-                prepared.report.geo_proof_valid = Some(false);
-                prepared.report.failures.push(format!(
-                    "malformed {ASSERTION_ZK_GEO_RADIUS} assertion: {e}"
-                ));
-                return prepared;
-            }
-        };
-
-        prepared.report.privacy_mode = PrivacyMode::Radius;
-        prepared.report.landmark_name = geo.landmark_name.clone();
-        prepared.report.radius_m = Some(geo.radius_m);
-        prepared.geo_time_window = Some(TimeWindow {
-            t_min: geo.t_min,
-            t_max: geo.t_max,
-        });
-
-        if has_raw_unredacted {
-            prepared.report.redaction_verified = false;
-            prepared.report.geo_proof_valid = Some(false);
-            prepared.report.failures.push(
-                "unredacted org.locus.raw_location still present alongside ZK geo proof"
-                    .to_string(),
-            );
-            return prepared;
-        }
-        prepared.report.redaction_verified = true;
-
-        if !geo
-            .expected_hash_hex
-            .eq_ignore_ascii_case(&commitments.location_commitment_sha256)
-        {
-            prepared.report.geo_proof_valid = Some(false);
-            prepared.report.failures.push(format!(
-                "ZK geo_radius hash mismatch: proof={} parent={}",
-                geo.expected_hash_hex, commitments.location_commitment_sha256
-            ));
-            return prepared;
-        }
-
-        if let Err(e) = validate_geo_public_inputs(&geo) {
-            prepared.report.geo_proof_valid = Some(false);
-            prepared.report.failures.push(e.to_string());
-            return prepared;
-        }
-
-        match validate_vk_pin(&geo.vk_hex, PINNED_GEO_RADIUS_VK_SHA256, "geo_radius") {
-            Ok(vk_sha256) => {
-                prepared.geo_vk_pinned_match = Some(true);
-                prepared.geo_task = Some(ZkVerifyTask {
-                    circuit: "geo_radius".to_string(),
-                    proof_hex: geo.proof_hex,
-                    public_inputs: geo.public_inputs,
-                    vk_hex: geo.vk_hex,
-                    vk_sha256,
-                });
-            }
-            Err(e) => {
-                prepared.geo_vk_pinned_match = Some(false);
-                prepared.report.geo_proof_valid = Some(false);
-                prepared.report.failures.push(e.to_string());
-                return prepared;
-            }
-        }
-    } else if has_raw_unredacted {
-        prepared.report.privacy_mode = PrivacyMode::Exact;
-        prepared.report.redaction_verified = true;
-    } else {
-        prepared.report.privacy_mode = PrivacyMode::Hidden;
-        prepared.report.redaction_verified = true;
-    }
-
-    if has_edit_label {
-        let edit = match active.find_assertion::<PixelEditAssertion>(ASSERTION_ZK_PIXEL_EDIT) {
-            Ok(p) => p,
-            Err(e) => {
-                prepared.report.pixel_edit_proof_valid = Some(false);
-                prepared.report.failures.push(format!(
-                    "malformed {ASSERTION_ZK_PIXEL_EDIT} assertion: {e}"
-                ));
-                return prepared;
-            }
-        };
-
-        prepared.edit_summary = Some(build_edit_summary(&edit));
-
-        let orig_match = match (
-            parse_fr_hex(&edit.orig_root),
-            parse_fr_hex(&commitments.tile_merkle_root),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        };
-        if !orig_match {
-            prepared.report.pixel_edit_proof_valid = Some(false);
-            prepared.report.failures.push(format!(
-                "ZK pixel_edit orig_root mismatch: proof={} parent={}",
-                edit.orig_root, commitments.tile_merkle_root
-            ));
-            return prepared;
-        }
-
-        if let Err(e) = validate_pixel_edit_public_inputs(&edit) {
-            prepared.report.pixel_edit_proof_valid = Some(false);
-            prepared.report.failures.push(e.to_string());
-            return prepared;
-        }
-
-        match compute_edited_tile_root(image_bytes, &edit.blur_mask, edit.crop_box) {
-            Ok(computed) => {
-                prepared.computed_edit_root = Some(computed.clone());
-                let edit_match = match (parse_fr_hex(&computed), parse_fr_hex(&edit.edit_root)) {
-                    (Ok(a), Ok(b)) => a == b,
-                    _ => false,
-                };
-                if !edit_match {
-                    prepared.report.pixel_edit_proof_valid = Some(false);
-                    prepared.report.failures.push(format!(
-                        "output image tile Merkle root mismatch: computed={computed} proof={}",
-                        edit.edit_root
-                    ));
-                    return prepared;
-                }
-            }
-            Err(e) => {
-                prepared.report.pixel_edit_proof_valid = Some(false);
-                prepared.report.failures.push(e.to_string());
-                return prepared;
-            }
-        }
-
-        match validate_vk_pin(&edit.vk_hex, PINNED_PIXEL_EDIT_VK_SHA256, "pixel_edit") {
-            Ok(vk_sha256) => {
-                prepared.pixel_edit_vk_pinned_match = Some(true);
-                prepared.pixel_edit_task = Some(ZkVerifyTask {
-                    circuit: "pixel_edit".to_string(),
-                    proof_hex: edit.proof_hex,
-                    public_inputs: edit.public_inputs,
-                    vk_hex: edit.vk_hex,
-                    vk_sha256,
-                });
-            }
-            Err(e) => {
-                prepared.pixel_edit_vk_pinned_match = Some(false);
-                prepared.report.pixel_edit_proof_valid = Some(false);
-                prepared.report.failures.push(e.to_string());
-                return prepared;
-            }
-        }
-    }
-
-    if prepared.report.tsa_status == TsaStatus::Failed {
-        prepared
-            .report
-            .failures
-            .push("TSA status is Failed".to_string());
-        return prepared;
-    }
-
-    prepared.ready_for_zk = prepared.geo_task.is_some() || prepared.pixel_edit_task.is_some();
-    prepared.precheck_passed_no_zk = !prepared.ready_for_zk;
-    prepared
+    finalize_stage1(prepared, report, capture)
 }
 
 /// Core pure-Rust Stage 1 verifier for detached `.locus.proof` sidecar bundles.
@@ -869,10 +420,9 @@ pub fn prepare_sidecar_verification_internal(
     sidecar_json: &str,
     crl_json: &str,
 ) -> PreparedVerification {
-    let img_hash = hex::encode(Sha256::digest(image_bytes));
     let mut prepared = PreparedVerification {
         mode: "sidecar".to_string(),
-        image_sha256: img_hash.clone(),
+        image_sha256: hex::encode(Sha256::digest(image_bytes)),
         ..Default::default()
     };
 
@@ -895,152 +445,11 @@ pub fn prepare_sidecar_verification_internal(
         }
     };
 
-    if img_hash != sidecar.original_image_sha256.to_ascii_lowercase() {
-        prepared
-            .report
-            .failures
-            .push("image SHA-256 does not match detached .locus.proof sidecar".to_string());
-        return prepared;
-    }
-
-    prepared.report.tsa_status = sidecar.commitments.tsa_status;
-    prepared.report.parent_location_hash_hex =
-        Some(sidecar.commitments.location_commitment_sha256.clone());
-    prepared.report.parent_tile_merkle_root = Some(sidecar.commitments.tile_merkle_root.clone());
-    prepared.report.cert_serial_hex = Some(sidecar.commitments.cert_serial_hex.clone());
     prepared.tsa_timestamp_utc = sidecar.commitments.tsa_timestamp_utc;
-    prepared.device_captured_at_utc = Some(sidecar.commitments.captured_at_utc);
+    let capture = CaptureZkVerifier::default();
+    let report = verify_with_sidecar(image_bytes, &sidecar, &crl, &capture);
 
-    if is_serial_revoked(&crl, &sidecar.commitments.cert_serial_hex) {
-        prepared.report.cert_revoked = true;
-        prepared
-            .report
-            .failures
-            .push("signing certificate in sidecar is revoked".to_string());
-        return prepared;
-    }
-
-    if let Some(geo) = sidecar.geo_radius_proof {
-        prepared.report.privacy_mode = PrivacyMode::Radius;
-        prepared.report.landmark_name = geo.landmark_name.clone();
-        prepared.report.radius_m = Some(geo.radius_m);
-        prepared.report.redaction_verified = true;
-        prepared.geo_time_window = Some(TimeWindow {
-            t_min: geo.t_min,
-            t_max: geo.t_max,
-        });
-
-        if !geo
-            .expected_hash_hex
-            .eq_ignore_ascii_case(&sidecar.commitments.location_commitment_sha256)
-        {
-            prepared.report.geo_proof_valid = Some(false);
-            prepared
-                .report
-                .failures
-                .push("sidecar geo_radius hash mismatch".to_string());
-            return prepared;
-        }
-        if let Err(e) = validate_geo_public_inputs(&geo) {
-            prepared.report.geo_proof_valid = Some(false);
-            prepared.report.failures.push(e.to_string());
-            return prepared;
-        }
-        match validate_vk_pin(&geo.vk_hex, PINNED_GEO_RADIUS_VK_SHA256, "geo_radius") {
-            Ok(vk_sha256) => {
-                prepared.geo_vk_pinned_match = Some(true);
-                prepared.geo_task = Some(ZkVerifyTask {
-                    circuit: "geo_radius".to_string(),
-                    proof_hex: geo.proof_hex,
-                    public_inputs: geo.public_inputs,
-                    vk_hex: geo.vk_hex,
-                    vk_sha256,
-                });
-            }
-            Err(e) => {
-                prepared.geo_vk_pinned_match = Some(false);
-                prepared.report.geo_proof_valid = Some(false);
-                prepared.report.failures.push(e.to_string());
-                return prepared;
-            }
-        }
-    }
-
-    if let Some(edit) = sidecar.pixel_edit_proof {
-        prepared.edit_summary = Some(build_edit_summary(&edit));
-        let orig_match = match (
-            parse_fr_hex(&edit.orig_root),
-            parse_fr_hex(&sidecar.commitments.tile_merkle_root),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        };
-        if !orig_match {
-            prepared.report.pixel_edit_proof_valid = Some(false);
-            prepared
-                .report
-                .failures
-                .push("sidecar pixel_edit orig_root mismatch".to_string());
-            return prepared;
-        }
-        if let Err(e) = validate_pixel_edit_public_inputs(&edit) {
-            prepared.report.pixel_edit_proof_valid = Some(false);
-            prepared.report.failures.push(e.to_string());
-            return prepared;
-        }
-        match compute_edited_tile_root(image_bytes, &edit.blur_mask, edit.crop_box) {
-            Ok(computed) => {
-                prepared.computed_edit_root = Some(computed.clone());
-                let edit_match = match (parse_fr_hex(&computed), parse_fr_hex(&edit.edit_root)) {
-                    (Ok(a), Ok(b)) => a == b,
-                    _ => false,
-                };
-                if !edit_match {
-                    prepared.report.pixel_edit_proof_valid = Some(false);
-                    prepared.report.failures.push(format!(
-                        "sidecar tile Merkle root mismatch: computed={computed} proof={}",
-                        edit.edit_root
-                    ));
-                    return prepared;
-                }
-            }
-            Err(e) => {
-                prepared.report.pixel_edit_proof_valid = Some(false);
-                prepared.report.failures.push(e.to_string());
-                return prepared;
-            }
-        }
-        match validate_vk_pin(&edit.vk_hex, PINNED_PIXEL_EDIT_VK_SHA256, "pixel_edit") {
-            Ok(vk_sha256) => {
-                prepared.pixel_edit_vk_pinned_match = Some(true);
-                prepared.pixel_edit_task = Some(ZkVerifyTask {
-                    circuit: "pixel_edit".to_string(),
-                    proof_hex: edit.proof_hex,
-                    public_inputs: edit.public_inputs,
-                    vk_hex: edit.vk_hex,
-                    vk_sha256,
-                });
-            }
-            Err(e) => {
-                prepared.pixel_edit_vk_pinned_match = Some(false);
-                prepared.report.pixel_edit_proof_valid = Some(false);
-                prepared.report.failures.push(e.to_string());
-                return prepared;
-            }
-        }
-    }
-
-    if prepared.report.tsa_status == TsaStatus::Failed {
-        prepared
-            .report
-            .failures
-            .push("TSA status in sidecar is Failed".to_string());
-        return prepared;
-    }
-
-    prepared.ready_for_zk = prepared.geo_task.is_some() || prepared.pixel_edit_task.is_some();
-    prepared.precheck_passed_no_zk = !prepared.ready_for_zk;
-    prepared
+    finalize_stage1(prepared, report, capture)
 }
 
 /// Core pure-Rust Stage 3 finalizer enforcing strict fail-closed verdict rules.
@@ -1128,6 +537,7 @@ pub fn finalize_verification_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use locus_core::PrivacyMode;
     use std::path::PathBuf;
 
     fn fixtures_dir() -> PathBuf {
@@ -1143,70 +553,43 @@ mod tests {
     }
 
     #[test]
-    fn exposes_package_version() {
+    fn exposes_package_version_and_locus_zk_pinned_vks() {
         assert_eq!(verifier_version(), "0.1.0");
+        assert_eq!(pinned_geo_vk_sha256(), GEO_RADIUS_VK_SHA256_HEX);
+        assert_eq!(pinned_pixel_edit_vk_sha256(), PIXEL_EDIT_VK_SHA256_HEX);
     }
 
     #[test]
-    fn decimal_serial_handles_160_bit_rfc5280_serials() {
-        // 2^159 + 0x123456 = 730750818665451459101842416358141509827966271488 + 1193046
-        let dec = "730750818665451459101842416358141509827967464534";
-        assert_eq!(
-            decimal_serial_to_hex(dec).as_deref(),
-            Some("8000000000000000000000000000000000123456")
-        );
-        assert_eq!(decimal_serial_to_hex("270544960").as_deref(), Some("10203040"));
-        assert_eq!(decimal_serial_to_hex("0").as_deref(), Some("0"));
-        assert_eq!(decimal_serial_to_hex("not-a-number"), None);
-    }
-
-    #[test]
-    fn parse_fr_hex_rejects_non_canonical_modulus_values() {
-        // BN254 Fr scalar field modulus
-        let modulus = "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001";
-        let modulus_plus_one =
-            "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000002";
-        let max_valid = "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000";
-        assert!(parse_fr_hex(modulus).is_err());
-        assert!(parse_fr_hex(modulus_plus_one).is_err());
-        assert!(parse_fr_hex(max_valid).is_ok());
-        assert!(parse_fr_hex("0x0").is_ok());
-        assert!(parse_fr_hex("0x").is_err());
-    }
-
-    #[test]
-    fn serial_normalization_handles_prefixes_and_colons() {
-        assert_eq!(normalize_serial_hex("0x00:0A:Bc"), "abc");
-        assert_eq!(normalize_serial_hex("0000"), "0");
-    }
-
-    #[test]
-    fn verifies_all_eight_golden_fixtures_stage1_and_stage3() {
+    fn verifies_all_eight_regenerated_golden_fixtures() {
         let root_pem = std::fs::read_to_string(fixtures_dir().join("test_root_ca.pem")).unwrap();
 
-        // 1. valid_exact.jpg -> VERIFIED (no ZK needed)
+        // 1. valid_exact.jpg -> VERIFIED (real RFC 3161 sigTst, no ZK needed)
         let exact = read_fixture("valid_exact.jpg");
         let p = prepare_verification_internal(&exact, &root_pem, "");
         assert!(p.report.failures.is_empty(), "{:?}", p.report.failures);
         assert!(p.precheck_passed_no_zk);
+        assert_eq!(p.report.verdict, Verdict::Failed); // Must stay Failed until finalize
         let r = finalize_verification_internal(p, None, None);
         assert_eq!(r.verdict, Verdict::Verified);
         assert_eq!(r.privacy_mode, PrivacyMode::Exact);
+        assert_eq!(r.tsa_status, TsaStatus::Verified);
 
-        // 2. valid_radius_inside.jpg -> requires geo ZK; fails closed if ZK false/None, verifies if true
+        // 2. valid_radius_inside.jpg -> requires geo ZK; fails closed if false/None
         let radius = read_fixture("valid_radius_inside.jpg");
         let p = prepare_verification_internal(&radius, &root_pem, "");
         assert!(p.report.failures.is_empty(), "{:?}", p.report.failures);
         assert!(p.geo_task.is_some());
         assert_eq!(p.geo_vk_pinned_match, Some(true));
-        let fail_closed = finalize_verification_internal(p.clone(), None, None);
-        assert_eq!(fail_closed.verdict, Verdict::Failed);
+        assert_eq!(
+            finalize_verification_internal(p.clone(), None, None).verdict,
+            Verdict::Failed
+        );
         let ok = finalize_verification_internal(p, Some(true), None);
         assert_eq!(ok.verdict, Verdict::Verified);
         assert_eq!(ok.privacy_mode, PrivacyMode::Radius);
         assert!(ok.redaction_verified);
 
-        // 3. valid_cropped_blurred.jpg -> requires geo + pixel_edit ZK, both pinned VKs match
+        // 3. valid_cropped_blurred.jpg -> requires geo + pixel_edit ZK
         let cropped = read_fixture("valid_cropped_blurred.jpg");
         let p = prepare_verification_internal(&cropped, &root_pem, "");
         assert!(p.report.failures.is_empty(), "{:?}", p.report.failures);
@@ -1214,12 +597,14 @@ mod tests {
         assert!(p.pixel_edit_task.is_some());
         assert_eq!(p.geo_vk_pinned_match, Some(true));
         assert_eq!(p.pixel_edit_vk_pinned_match, Some(true));
-        let fail_edit = finalize_verification_internal(p.clone(), Some(true), Some(false));
-        assert_eq!(fail_edit.verdict, Verdict::Failed);
+        assert_eq!(
+            finalize_verification_internal(p.clone(), Some(true), Some(false)).verdict,
+            Verdict::Failed
+        );
         let ok = finalize_verification_internal(p, Some(true), Some(true));
         assert_eq!(ok.verdict, Verdict::Verified);
 
-        // 4. offline_pending_tsa.jpg -> CAUTION
+        // 4. offline_pending_tsa.jpg -> CAUTION (no sigTst, PendingOffline)
         let offline = read_fixture("offline_pending_tsa.jpg");
         let p = prepare_verification_internal(&offline, &root_pem, "");
         assert!(p.report.failures.is_empty(), "{:?}", p.report.failures);
@@ -1228,7 +613,7 @@ mod tests {
         assert_eq!(ok.verdict, Verdict::Caution);
         assert_eq!(ok.tsa_status, TsaStatus::PendingOffline);
 
-        // 5. tampered_1px.jpg -> FAILED in Stage 1 (M_edit mismatch)
+        // 5. tampered_1px.jpg -> FAILED (M_edit mismatch)
         let tampered = read_fixture("tampered_1px.jpg");
         let p = prepare_verification_internal(&tampered, &root_pem, "");
         assert!(!p.report.failures.is_empty());
@@ -1237,32 +622,40 @@ mod tests {
             .failures
             .iter()
             .any(|f| f.contains("tile Merkle root mismatch")));
-        let r = finalize_verification_internal(p, Some(true), Some(true));
-        assert_eq!(r.verdict, Verdict::Failed);
+        assert_eq!(
+            finalize_verification_internal(p, Some(true), Some(true)).verdict,
+            Verdict::Failed
+        );
 
-        // 6. forged_radius_outside.jpg -> caught in Stage 1 (public inputs mismatch h_out) and fails closed even if Stage 2 were forced true
+        // 6. forged_radius_outside.jpg -> FAILED
         let forged = read_fixture("forged_radius_outside.jpg");
         let p = prepare_verification_internal(&forged, &root_pem, "");
-        assert!(!p.report.failures.is_empty(), "forged fixture must fail Stage 1");
-        let r = finalize_verification_internal(p, Some(true), None);
-        assert_eq!(r.verdict, Verdict::Failed);
+        assert!(!p.report.failures.is_empty());
+        assert_eq!(
+            finalize_verification_internal(p, Some(true), None).verdict,
+            Verdict::Failed
+        );
 
-        // 7. unredacted_leak_check.jpg -> FAILED in Stage 1 (unredacted raw_location)
+        // 7. unredacted_leak_check.jpg -> FAILED
         let leaked = read_fixture("unredacted_leak_check.jpg");
         let p = prepare_verification_internal(&leaked, &root_pem, "");
         assert!(!p.report.redaction_verified);
         assert!(p.report.failures.iter().any(|f| f.contains("unredacted")));
-        let r = finalize_verification_internal(p, Some(true), None);
-        assert_eq!(r.verdict, Verdict::Failed);
+        assert_eq!(
+            finalize_verification_internal(p, Some(true), None).verdict,
+            Verdict::Failed
+        );
 
-        // 8. replayed_zk_proof.jpg -> FAILED in Stage 1 (H_a mismatch)
+        // 8. replayed_zk_proof.jpg -> FAILED
         let replayed = read_fixture("replayed_zk_proof.jpg");
         let p = prepare_verification_internal(&replayed, &root_pem, "");
         assert!(p.report.failures.iter().any(|f| f.contains("hash mismatch")));
-        let r = finalize_verification_internal(p, Some(true), None);
-        assert_eq!(r.verdict, Verdict::Failed);
+        assert_eq!(
+            finalize_verification_internal(p, Some(true), None).verdict,
+            Verdict::Failed
+        );
 
-        // 9. CRL revocation via normalized hex serial rejects valid fixture
+        // 9. CRL revocation via normalized COSE x5chain leaf serial
         let crl = r#"{"revoked_serials_hex":["0x10:20:30:40"]}"#;
         let revoked = prepare_verification_internal(&radius, &root_pem, crl);
         assert!(revoked.report.cert_revoked);
@@ -1278,8 +671,10 @@ mod tests {
         let sp = prepare_sidecar_verification_internal(&radius, &sidecar_json, "");
         assert!(sp.report.failures.is_empty(), "{:?}", sp.report.failures);
         assert!(sp.geo_task.is_some());
-        let sr = finalize_verification_internal(sp, Some(true), None);
-        assert_eq!(sr.verdict, Verdict::Caution);
+        assert_eq!(
+            finalize_verification_internal(sp, Some(true), None).verdict,
+            Verdict::Caution
+        );
 
         // Sidecar image SHA-256 mismatch fails closed
         let bad_sp = prepare_sidecar_verification_internal(&exact, &sidecar_json, "");
