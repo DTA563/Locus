@@ -1,0 +1,5 @@
+# Large locally cached BN254/Grumpkin CRS binaries (copy from circuits/target/crs)
+public/crs/*.dat
+
+# Generated wasm-pack output copied for local serving
+public/wasm/
