@@ -1837,6 +1837,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "time",
+ "x509-parser",
 ]
 
 [[package]]
@@ -1861,6 +1862,7 @@ version = "0.1.0"
 dependencies = [
  "ark-bn254",
  "ark-ff",
+ "c2pa",
  "hex",
  "image",
  "locus-core",

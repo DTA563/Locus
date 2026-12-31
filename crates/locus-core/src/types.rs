@@ -106,37 +106,191 @@ pub struct RawLocationAssertion {
     pub raw_marker: String,
 }
 
+/// BN254 scalar field modulus `r` in big-endian bytes.
+pub const BN254_FR_MODULUS_BE: [u8; 32] = [
+    0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81, 0x58, 0x5d,
+    0x28, 0x33, 0xe8, 0x48, 0x79, 0xb9, 0x70, 0x91, 0x43, 0xe1, 0xf5, 0x93, 0xf0, 0x00, 0x00, 0x01,
+];
+
+/// Parses a hex-encoded BN254 `Fr` element into canonical 32-byte big-endian form,
+/// rejecting empty, malformed, oversized, or non-canonical (`>= r`) encodings.
+pub fn parse_bn254_fr_hex(s: &str) -> Result<[u8; 32], LocusError> {
+    let trimmed = s.trim();
+    let raw = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(LocusError::InvalidProof(format!(
+            "invalid BN254 Fr hex string: '{s}'"
+        )));
+    }
+    let stripped = raw.trim_start_matches('0');
+    let normalized = if stripped.is_empty() {
+        "00".to_string()
+    } else if stripped.len() % 2 == 1 {
+        format!("0{stripped}")
+    } else {
+        stripped.to_string()
+    };
+    if normalized.len() > 64 {
+        return Err(LocusError::InvalidProof(format!(
+            "BN254 Fr hex exceeds 32 bytes: '{s}'"
+        )));
+    }
+    let bytes = hex::decode(&normalized)
+        .map_err(|e| LocusError::InvalidProof(format!("invalid BN254 Fr hex '{s}': {e}")))?;
+    let mut out = [0u8; 32];
+    out[32 - bytes.len()..].copy_from_slice(&bytes);
+    if out >= BN254_FR_MODULUS_BE {
+        return Err(LocusError::InvalidProof(format!(
+            "non-canonical BN254 Fr value >= modulus: '{s}'"
+        )));
+    }
+    Ok(out)
+}
+
+/// Returns true iff two hex-encoded BN254 `Fr` values represent the exact same
+/// canonical field element. Fails closed on malformed or non-canonical inputs.
+pub fn bn254_fr_eq(a: &str, b: &str) -> Result<bool, LocusError> {
+    Ok(parse_bn254_fr_hex(a)? == parse_bn254_fr_hex(b)?)
+}
+
+/// Normalizes an X.509 certificate serial hex string for consistent CRL matching
+/// (trims whitespace, lowercases, strips `0x`, colons/hyphens/spaces, and leading zeros).
+pub fn normalize_cert_serial_hex(serial_hex: &str) -> String {
+    let trimmed = serial_hex.trim().to_ascii_lowercase();
+    let without_prefix = trimmed.strip_prefix("0x").unwrap_or(&trimmed);
+    let compact: String = without_prefix
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | ' ' | '\t'))
+        .collect();
+    if compact.is_empty() {
+        return String::new();
+    }
+    let stripped = compact.trim_start_matches('0');
+    if stripped.is_empty() {
+        "0".to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn cbor_uint_bytes(v: u64) -> Vec<u8> {
+    if v < 24 {
+        vec![v as u8]
+    } else if v <= u8::MAX as u64 {
+        vec![0x18, v as u8]
+    } else if v <= u16::MAX as u64 {
+        let mut out = vec![0x19];
+        out.extend_from_slice(&(v as u16).to_be_bytes());
+        out
+    } else if v <= u32::MAX as u64 {
+        let mut out = vec![0x1a];
+        out.extend_from_slice(&(v as u32).to_be_bytes());
+        out
+    } else {
+        let mut out = vec![0x1b];
+        out.extend_from_slice(&v.to_be_bytes());
+        out
+    }
+}
+
+fn cbor_int_bytes(v: i64) -> Vec<u8> {
+    if v >= 0 {
+        cbor_uint_bytes(v as u64)
+    } else {
+        let arg = (-1i128 - i128::from(v)) as u64;
+        let mut out = cbor_uint_bytes(arg);
+        out[0] |= 0x20;
+        out
+    }
+}
+
 impl RawLocationAssertion {
-    /// Returns sensitive byte substrings that must appear zero times in any
+    /// Returns sensitive ASCII substrings that must appear zero times in any
     /// redacted output file.
     pub fn forbidden_leaks(&self) -> Vec<String> {
         let mut leaks = vec![
             self.raw_lat_microdeg.to_string(),
             self.raw_lon_microdeg.to_string(),
-            self.salt_hex.clone(),
+            self.bx.to_string(),
+            self.by.to_string(),
+            self.bz.to_string(),
+            self.captured_at_utc.to_string(),
+            self.salt_hex.to_ascii_lowercase(),
+            self.salt_hex.to_ascii_uppercase(),
         ];
         if !self.raw_marker.is_empty() {
             leaks.push(self.raw_marker.clone());
         }
+        leaks.dedup();
+        leaks
+    }
+
+    /// Returns sensitive raw byte patterns (ASCII strings, CBOR big-endian integer
+    /// encodings, raw decoded 32-byte salt, and private field markers) that must
+    /// appear zero times in any redacted output file.
+    pub fn forbidden_leak_bytes(&self) -> Vec<Vec<u8>> {
+        let mut leaks: Vec<Vec<u8>> = self
+            .forbidden_leaks()
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.into_bytes())
+            .collect();
+
+        // Private struct field names should never survive soft-redaction.
+        for key in ["raw_lat_microdeg", "raw_lon_microdeg", "raw_marker"] {
+            leaks.push(key.as_bytes().to_vec());
+        }
+
+        // Decoded raw 32-byte salt (in case serialized as binary bytes instead of hex).
+        if let Ok(salt_bytes) = hex::decode(self.salt_hex.trim().trim_start_matches("0x")) {
+            if salt_bytes.len() >= 16 {
+                leaks.push(salt_bytes);
+            }
+        }
+
+        // CBOR minimal integer encodings (only >= 4 bytes to avoid JPEG entropy false positives).
+        for signed_val in [self.raw_lat_microdeg, self.raw_lon_microdeg] {
+            let encoded = cbor_int_bytes(signed_val);
+            if encoded.len() >= 4 {
+                leaks.push(encoded);
+            }
+        }
+        for unsigned_val in [self.bx, self.by, self.bz, self.captured_at_utc] {
+            let encoded = cbor_uint_bytes(unsigned_val);
+            if encoded.len() >= 4 {
+                leaks.push(encoded);
+            }
+            // Also guard against non-minimal 64-bit CBOR encoding.
+            let mut fixed64 = vec![0x1b];
+            fixed64.extend_from_slice(&unsigned_val.to_be_bytes());
+            leaks.push(fixed64);
+        }
+
         leaks
     }
 }
 
 /// Public commitments locked inside the hardware-signed parent capture claim
 /// (`org.locus.capture_commitments`).
+///
+/// Exact capture timestamp (`captured_at_utc`) is intentionally excluded here
+/// so soft-redaction removes it completely, leaving only the ZK `[t_min, t_max]`
+/// window and validated RFC 3161 TSA timestamp when present.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureCommitments {
     /// Hex SHA-256 hash `H_a` of canonical 64-byte `A_raw`.
     pub location_commitment_sha256: String,
     /// Hex/decimal BN254 Poseidon2 Merkle root `M_orig` of the 4x4 tile grid.
     pub tile_merkle_root: String,
-    /// Trusted timestamp status at signing time.
+    /// Trusted timestamp status at signing time (never trusted without `sigTst`).
     pub tsa_status: TsaStatus,
     /// Optional RFC 3161 TSA timestamp (UTC seconds).
     pub tsa_timestamp_utc: Option<u64>,
-    /// Capture Unix timestamp (UTC seconds) reported by device.
-    pub captured_at_utc: u64,
-    /// Optional device signing certificate serial number (hex) for CRL checks.
+    /// Informational device signing certificate serial number (hex).
+    /// Verifiers MUST extract the real serial from the validated COSE `x5chain`.
     pub cert_serial_hex: String,
 }
 
@@ -191,10 +345,13 @@ pub struct CrlSnapshot {
 
 impl CrlSnapshot {
     pub fn is_revoked(&self, serial_hex: &str) -> bool {
-        let needle = serial_hex.trim().to_ascii_lowercase();
+        let needle = normalize_cert_serial_hex(serial_hex);
+        if needle.is_empty() {
+            return false;
+        }
         self.revoked_serials_hex
             .iter()
-            .any(|s| s.trim().to_ascii_lowercase() == needle)
+            .any(|s| normalize_cert_serial_hex(s) == needle)
     }
 }
 
