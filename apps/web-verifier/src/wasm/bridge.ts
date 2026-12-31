@@ -24,7 +24,7 @@ export interface PreparedVerificationJson {
 }
 
 export interface LocusWasmModule {
-  default: (moduleOrPath?: string | URL) => Promise<unknown>;
+  default: (moduleOrPath?: string | URL | { module_or_path: string | URL }) => Promise<unknown>;
   verifier_version: () => string;
   pinned_geo_vk_sha256: () => string;
   pinned_pixel_edit_vk_sha256: () => string;
@@ -56,7 +56,7 @@ export async function loadLocusWasm(): Promise<LocusWasmModule> {
     wasmModulePromise = (async () => {
       const modUrl = '/wasm/locus_wasm.js';
       const mod = (await import(/* @vite-ignore */ modUrl)) as unknown as LocusWasmModule;
-      await mod.default('/wasm/locus_wasm_bg.wasm');
+      await mod.default({ module_or_path: '/wasm/locus_wasm_bg.wasm' });
       return mod;
     })().catch((err) => {
       wasmModulePromise = null;
