@@ -65,11 +65,16 @@ export const App: React.FC = () => {
   useEffect(() => {
     return () => {
       disposeWorker();
+    };
+  }, [disposeWorker]);
+
+  useEffect(() => {
+    return () => {
       if (previewUrl) {
         URL.revokeObjectURL(previewUrl);
       }
     };
-  }, [disposeWorker, previewUrl]);
+  }, [previewUrl]);
 
   const clearPreview = useCallback(() => {
     setPreviewUrl((prev) => {
