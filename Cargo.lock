@@ -2212,8 +2212,16 @@ dependencies = [
 name = "locus-wasm"
 version = "0.1.0"
 dependencies = [
+ "ark-bn254",
+ "ark-ff",
+ "c2pa",
+ "hex",
  "locus-core",
  "locus-zk",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "wasm-bindgen",
 ]
 
 [[package]]
