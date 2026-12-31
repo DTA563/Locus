@@ -34,13 +34,14 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use c2pa::{CallbackSigner, SigningAlg};
+use c2pa::{Context, Signer as C2paSigner, SigningAlg};
 use ciborium::Value;
 use http_body_util::BodyExt;
 use image::{ImageBuffer, Rgb};
 use locus_core::{
-    build_context, sign_initial_capture, verify_asset, CaptureCommitments, CrlSnapshot,
-    RawLocationAssertion, RejectAllZkVerifier, TsaStatus, Verdict,
+    build_context_with_signer, sign_initial_capture, verify_asset_with_tsa_anchor,
+    CaptureCommitments, CrlSnapshot, RawLocationAssertion, RejectAllZkVerifier, TestPki, TsaStatus,
+    Verdict,
 };
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use p256::pkcs8::DecodePrivateKey;
@@ -556,21 +557,77 @@ fn make_test_jpeg() -> Vec<u8> {
     buf.into_inner()
 }
 
+struct EnrolledTsaSigner {
+    device_key_pem: String,
+    chain_der: Vec<Vec<u8>>,
+    tsa_pki: TestPki,
+}
+
+impl C2paSigner for EnrolledTsaSigner {
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, c2pa::Error> {
+        let sk = SigningKey::from_pkcs8_pem(&self.device_key_pem)
+            .map_err(|e| c2pa::Error::OtherError(Box::new(e)))?;
+        let sig: Signature = sk.sign(data);
+        Ok(sig.to_bytes().to_vec())
+    }
+
+    fn alg(&self) -> SigningAlg {
+        SigningAlg::Es256
+    }
+
+    fn certs(&self) -> Result<Vec<Vec<u8>>, c2pa::Error> {
+        Ok(self.chain_der.clone())
+    }
+
+    fn reserve_size(&self) -> usize {
+        let cert_len: usize = self.chain_der.iter().map(Vec::len).sum();
+        let tsa_len: usize = self.tsa_pki.tsa_chain_der.iter().map(Vec::len).sum();
+        12_000 + cert_len + tsa_len
+    }
+
+    fn send_timestamp_request(
+        &self,
+        message: &[u8],
+        _context: &Context,
+    ) -> Option<Result<Vec<u8>, c2pa::Error>> {
+        let res = (|| -> Result<Vec<u8>, c2pa::Error> {
+            let req_der = self.timestamp_request_body(message)?;
+            self.tsa_pki
+                .issue_rfc3161_response(&req_der)
+                .map_err(|e| c2pa::Error::OtherError(Box::new(e)))
+        })();
+        Some(res)
+    }
+}
+
+fn parse_pem_chain_der(pem_chain: &str) -> Vec<Vec<u8>> {
+    let mut certs = Vec::new();
+    let mut rest = pem_chain.as_bytes();
+    while !rest.iter().all(|b| b.is_ascii_whitespace()) {
+        let (next, pem) = parse_x509_pem(rest).expect("valid PEM cert in chain");
+        certs.push(pem.contents);
+        rest = next;
+    }
+    certs
+}
+
 fn sign_jpeg_with_enrolled_cert(
     enrolled: &EnrollResponse,
     device_key: &KeyPair,
     locus_root_pem: &str,
+    tsa_pki: &TestPki,
 ) -> Vec<u8> {
-    let key_pem = device_key.serialize_pem();
-    let chain_bytes = enrolled.cert_chain_pem.as_bytes().to_vec();
-    let sign_fn = move |_ctx: *const (), data: &[u8]| -> Result<Vec<u8>, c2pa::Error> {
-        let sk = SigningKey::from_pkcs8_pem(&key_pem)
-            .map_err(|e| c2pa::Error::OtherError(Box::new(e)))?;
-        let sig: Signature = sk.sign(data);
-        Ok(sig.to_bytes().to_vec())
+    let signer = EnrolledTsaSigner {
+        device_key_pem: device_key.serialize_pem(),
+        chain_der: parse_pem_chain_der(&enrolled.cert_chain_pem),
+        tsa_pki: tsa_pki.clone(),
     };
-    let signer = CallbackSigner::new(sign_fn, SigningAlg::Es256, chain_bytes);
-    let ctx = build_context(locus_root_pem, Some(signer)).expect("build c2pa context");
+    let ctx = build_context_with_signer(
+        locus_root_pem,
+        Some(&tsa_pki.root_ca_pem),
+        Some(signer),
+    )
+    .expect("build c2pa context with RFC 3161 TSA");
 
     let raw = RawLocationAssertion {
         raw_lat_microdeg: 9_098_123,
@@ -587,7 +644,6 @@ fn sign_jpeg_with_enrolled_cert(
         tile_merkle_root: "0xorigroot".to_string(),
         tsa_status: TsaStatus::Verified,
         tsa_timestamp_utc: Some(1_798_671_610),
-        captured_at_utc: 1_798_671_600,
         cert_serial_hex: enrolled.serial_hex.clone(),
     };
     sign_initial_capture(&ctx, &make_test_jpeg(), &raw, &comm).expect("sign jpeg")
@@ -669,17 +725,21 @@ async fn android_strongbox_enroll_signs_c2pa_and_verifies_and_revokes() {
         panic!("expected AKI/SKI extensions");
     }
 
-    // (a) Sign a JPEG with the issued 7-day cert and verify via locus_core::verify_asset.
-    let signed_jpeg = sign_jpeg_with_enrolled_cert(&enrolled, &device_key, &h.locus_root_pem);
-    let report = verify_asset(
+    // (a) Sign a JPEG with the issued 7-day cert + RFC 3161 TSA and verify via locus_core.
+    let tsa_pki = TestPki::generate(&[0x7a, 0x7b, 0x7c]).unwrap();
+    let signed_jpeg =
+        sign_jpeg_with_enrolled_cert(&enrolled, &device_key, &h.locus_root_pem, &tsa_pki);
+    let report = verify_asset_with_tsa_anchor(
         &signed_jpeg,
         &h.locus_root_pem,
+        Some(&tsa_pki.root_ca_pem),
         &CrlSnapshot::default(),
         &RejectAllZkVerifier,
     );
     assert_eq!(report.verdict, Verdict::Verified, "{report:?}");
     assert!(report.c2pa_trusted);
     assert!(!report.cert_revoked);
+    assert_eq!(report.cert_serial_hex.as_deref(), Some(enrolled.serial_hex.as_str()));
 
     // (j1) Revocation with wrong recovery code MUST fail closed (401).
     let (bad_status, _) = h
@@ -719,11 +779,12 @@ async fn android_strongbox_enroll_signs_c2pa_and_verifies_and_revokes() {
     assert!(tampered.verify_signature(&h.locus_inter_spki_der).is_err());
     assert!(bundle.revoked_serials_hex.contains(&enrolled.serial_hex));
 
-    // Must deserialize directly as locus_core::CrlSnapshot and fail closed verify_asset.
+    // Must deserialize directly as locus_core::CrlSnapshot and fail closed verify_asset_with_tsa_anchor.
     let snapshot: CrlSnapshot = serde_json::from_value(crl_json).unwrap();
-    let revoked_report = verify_asset(
+    let revoked_report = verify_asset_with_tsa_anchor(
         &signed_jpeg,
         &h.locus_root_pem,
+        Some(&tsa_pki.root_ca_pem),
         &snapshot,
         &RejectAllZkVerifier,
     );
@@ -753,10 +814,13 @@ async fn ios_app_attest_valid_enrollment_succeeds_and_signs_c2pa() {
     let enrolled: EnrollResponse = serde_json::from_value(json).unwrap();
     assert_eq!(enrolled.platform, Platform::IosAppAttest);
 
-    let signed_jpeg = sign_jpeg_with_enrolled_cert(&enrolled, &device_key, &h.locus_root_pem);
-    let report = verify_asset(
+    let tsa_pki = TestPki::generate(&[0x7d, 0x7e, 0x7f]).unwrap();
+    let signed_jpeg =
+        sign_jpeg_with_enrolled_cert(&enrolled, &device_key, &h.locus_root_pem, &tsa_pki);
+    let report = verify_asset_with_tsa_anchor(
         &signed_jpeg,
         &h.locus_root_pem,
+        Some(&tsa_pki.root_ca_pem),
         &CrlSnapshot::default(),
         &RejectAllZkVerifier,
     );
