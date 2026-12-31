@@ -31,6 +31,13 @@ pub const SECURITY_LEVEL_STRONGBOX: u64 = 2;
 /// Verified boot state enum values in Android `RootOfTrust`.
 pub const VERIFIED_BOOT_VERIFIED: u64 = 0;
 
+/// Android KeyMint/Keymaster `KeyOrigin::GENERATED` enum value (`0`).
+/// Imported, derived, or unknown keys MUST be rejected.
+pub const KEY_ORIGIN_GENERATED: u64 = 0;
+
+/// Context-specific tag for `origin` in `AuthorizationList`.
+const TAG_ORIGIN: u64 = 702;
+
 /// Context-specific tag for `rootOfTrust` in `AuthorizationList`.
 const TAG_ROOT_OF_TRUST: u64 = 704;
 
@@ -201,6 +208,9 @@ impl PlayIntegrityVerifier for Es256PlayIntegrityVerifier {
             ));
         }
 
+        // Note: native Google Play Integrity omits mockLocationDetected; on-device
+        // Location.isMock() / CLLocationSourceInformation.isSimulatedBySoftware checks
+        // remain mandatory alongside server-side verdict enforcement.
         if claims
             .environment_details
             .as_ref()
@@ -222,6 +232,7 @@ pub struct ParsedKeyDescription {
     pub attestation_security_level: u64,
     pub keymaster_security_level: u64,
     pub attestation_challenge: Vec<u8>,
+    pub key_origin: u64,
     pub device_locked: bool,
     pub verified_boot_state: u64,
 }
@@ -292,23 +303,47 @@ pub fn parse_key_description(ext_der: &[u8]) -> Result<ParsedKeyDescription, Api
         ));
     }
 
-    // rootOfTrust [704] MUST come from teeEnforced (never softwareEnforced).
-    let (device_locked, verified_boot_state) = parse_root_of_trust_from_auth_list(tee_enforced.value)?;
+    // origin [702] and rootOfTrust [704] MUST come from teeEnforced (never softwareEnforced),
+    // and duplicate entries MUST be rejected.
+    let (key_origin, device_locked, verified_boot_state) =
+        parse_tee_enforced_auth_list(tee_enforced.value)?;
 
     Ok(ParsedKeyDescription {
         attestation_security_level,
         keymaster_security_level,
         attestation_challenge,
+        key_origin,
         device_locked,
         verified_boot_state,
     })
 }
 
-fn parse_root_of_trust_from_auth_list(mut cursor: &[u8]) -> Result<(bool, u64), ApiError> {
+fn parse_tee_enforced_auth_list(mut cursor: &[u8]) -> Result<(u64, bool, u64), ApiError> {
+    let mut origin: Option<u64> = None;
+    let mut root_of_trust: Option<(bool, u64)> = None;
+
     while !cursor.is_empty() {
         let elem = read_der_element(cursor)?;
         cursor = elem.rest;
-        if elem.class == 2 && elem.constructed && elem.tag_number == TAG_ROOT_OF_TRUST {
+        if elem.class == 2 && elem.constructed && elem.tag_number == TAG_ORIGIN {
+            if origin.is_some() {
+                return Err(ApiError::AttestationRejected(
+                    "duplicate origin [702] tag in teeEnforced".to_string(),
+                ));
+            }
+            let int_elem = read_der_element(elem.value)?;
+            if int_elem.class != 0 || int_elem.tag_number != 2 || !int_elem.rest.is_empty() {
+                return Err(ApiError::AttestationRejected(
+                    "origin [702] must be an INTEGER".to_string(),
+                ));
+            }
+            origin = Some(der_to_u64(int_elem.value)?);
+        } else if elem.class == 2 && elem.constructed && elem.tag_number == TAG_ROOT_OF_TRUST {
+            if root_of_trust.is_some() {
+                return Err(ApiError::AttestationRejected(
+                    "duplicate rootOfTrust [704] tag in teeEnforced".to_string(),
+                ));
+            }
             let rot = read_der_element(elem.value)?;
             if rot.class != 0 || !rot.constructed || rot.tag_number != 16 || !rot.rest.is_empty() {
                 return Err(ApiError::AttestationRejected(
@@ -336,12 +371,17 @@ fn parse_root_of_trust_from_auth_list(mut cursor: &[u8]) -> Result<(bool, u64), 
                 ));
             }
             let verified_boot_state = der_to_u64(boot_state.value)?;
-            return Ok((device_locked, verified_boot_state));
+            root_of_trust = Some((device_locked, verified_boot_state));
         }
     }
-    Err(ApiError::AttestationRejected(
-        "rootOfTrust [704] missing from teeEnforced".to_string(),
-    ))
+
+    let key_origin = origin.ok_or_else(|| {
+        ApiError::AttestationRejected("origin [702] missing from teeEnforced".to_string())
+    })?;
+    let (device_locked, verified_boot_state) = root_of_trust.ok_or_else(|| {
+        ApiError::AttestationRejected("rootOfTrust [704] missing from teeEnforced".to_string())
+    })?;
+    Ok((key_origin, device_locked, verified_boot_state))
 }
 
 /// Strictly verifies an Android Key Attestation enrollment payload off-device.
@@ -417,6 +457,13 @@ pub async fn verify_android_attestation(
             ));
         }
     };
+
+    if desc.key_origin != KEY_ORIGIN_GENERATED {
+        return Err(ApiError::AttestationRejected(format!(
+            "imported or non-generated Android key rejected (origin={})",
+            desc.key_origin
+        )));
+    }
 
     if !desc.device_locked {
         return Err(ApiError::AttestationRejected(

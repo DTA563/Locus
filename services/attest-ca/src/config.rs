@@ -16,6 +16,8 @@ use crate::error::ApiError;
 pub const DEFAULT_CHALLENGE_TTL_SECONDS: u64 = 60;
 /// Default issued leaf C2PA signing certificate lifetime (7 days).
 pub const DEFAULT_LEAF_CERT_TTL_DAYS: u64 = 7;
+/// Default signed CRL bundle freshness window (1 hour).
+pub const DEFAULT_CRL_TTL_SECONDS: u64 = 3600;
 
 /// Production Apple App Attest AAGUID (`"appattest"` padded with 7 zero bytes).
 pub const APPLE_AAGUID_PRODUCTION: [u8; 16] = *b"appattest\0\0\0\0\0\0\0";
@@ -49,16 +51,18 @@ impl ServiceConfig {
     pub fn parse_pem_certs(pem_bundle: &str) -> Result<Vec<Vec<u8>>, ApiError> {
         let mut remaining = pem_bundle.as_bytes();
         let mut certs = Vec::new();
-        while !remaining.is_empty() {
-            match parse_x509_pem(remaining) {
-                Ok((rest, pem)) => {
-                    if pem.label == "CERTIFICATE" {
-                        certs.push(pem.contents);
-                    }
-                    remaining = rest;
-                }
-                Err(_) => break,
+        while !remaining.iter().all(|b| b.is_ascii_whitespace()) {
+            let (rest, pem) = parse_x509_pem(remaining).map_err(|e| {
+                ApiError::BadRequest(format!("invalid X.509 PEM certificate bundle: {e}"))
+            })?;
+            if pem.label != "CERTIFICATE" {
+                return Err(ApiError::BadRequest(format!(
+                    "unexpected PEM block label '{}', expected CERTIFICATE",
+                    pem.label
+                )));
             }
+            certs.push(pem.contents);
+            remaining = rest;
         }
         if certs.is_empty() {
             return Err(ApiError::BadRequest(

@@ -17,12 +17,13 @@ use time::OffsetDateTime;
 
 use crate::attest::android::verify_android_attestation;
 use crate::attest::ios::verify_ios_attestation;
-use crate::config::ServiceConfig;
+use crate::config::{ServiceConfig, DEFAULT_CRL_TTL_SECONDS};
 use crate::error::ApiError;
 use crate::store::AttestStore;
 use crate::types::{
-    hash_recovery_code, AttestationProof, ChallengeResponse, CrlBundle, EnrollRequest,
-    EnrollResponse, HealthResponse, IssuedCertificateRecord, RevokeRequest, RevokeResponse,
+    hash_recovery_code, normalize_serial_hex, AttestationProof, ChallengeResponse, CrlBundle,
+    EnrollRequest, EnrollResponse, HealthResponse, IssuedCertificateRecord, RevokeRequest,
+    RevokeResponse,
 };
 
 /// Shared clock trait allowing deterministic expiry testing without wall-clock sleeps.
@@ -190,7 +191,10 @@ async fn enroll_device(
 async fn get_crl(State(state): State<AppState>) -> Result<Json<CrlBundle>, ApiError> {
     let entries = state.store.list_revoked().await?;
     let now_utc = u64::try_from(state.clock.now_utc().unix_timestamp()).unwrap_or(0);
-    let bundle = state.config.locus_ca.sign_crl(entries, now_utc)?;
+    let bundle = state
+        .config
+        .locus_ca
+        .sign_crl(entries, now_utc, DEFAULT_CRL_TTL_SECONDS)?;
     Ok(Json(bundle))
 }
 
@@ -198,7 +202,7 @@ async fn revoke_certificate(
     State(state): State<AppState>,
     Json(req): Json<RevokeRequest>,
 ) -> Result<Json<RevokeResponse>, ApiError> {
-    let serial_hex = req.serial_hex.trim().to_ascii_lowercase();
+    let serial_hex = normalize_serial_hex(&req.serial_hex);
     if serial_hex.is_empty() || req.recovery_code.trim().is_empty() {
         return Err(ApiError::BadRequest(
             "serial_hex and recovery_code are required".to_string(),

@@ -152,6 +152,8 @@ pub struct CrlBundle {
     pub revoked_serials_hex: Vec<String>,
     pub entries: Vec<CrlEntry>,
     pub issued_at_utc: u64,
+    /// Expiry timestamp (Unix UTC seconds) bound under the CA signature to reject stale replays.
+    pub expires_at_utc: u64,
     /// Hex-encoded DER SubjectPublicKeyInfo of the signing Locus Intermediate CA.
     pub issuer_ca_pubkey_spki_der_hex: String,
     /// Hex-encoded IEEE P1363 raw 64-byte ECDSA P-256 signature (`r || s`).
@@ -162,6 +164,7 @@ impl CrlBundle {
     /// Deterministic canonical payload signed by the Locus Intermediate CA.
     pub fn canonical_signing_bytes(
         issued_at_utc: u64,
+        expires_at_utc: u64,
         revoked_serials_hex: &[String],
         entries: &[CrlEntry],
     ) -> Result<Vec<u8>, ApiError> {
@@ -169,6 +172,7 @@ impl CrlBundle {
         struct Payload<'a> {
             version: u32,
             issued_at_utc: u64,
+            expires_at_utc: u64,
             revoked_serials_hex: &'a [String],
             entries: &'a [CrlEntry],
         }
@@ -176,6 +180,7 @@ impl CrlBundle {
         let json = serde_json::to_vec(&Payload {
             version: 1,
             issued_at_utc,
+            expires_at_utc,
             revoked_serials_hex,
             entries,
         })
@@ -191,6 +196,11 @@ impl CrlBundle {
         if embedded_spki != expected_spki_der {
             return Err(ApiError::Ca("CRL issuer public key mismatch".to_string()));
         }
+        if self.expires_at_utc <= self.issued_at_utc {
+            return Err(ApiError::Ca(
+                "CRL expires_at_utc must be strictly greater than issued_at_utc".to_string(),
+            ));
+        }
         let vk = VerifyingKey::from_public_key_der(expected_spki_der)
             .map_err(|e| ApiError::Ca(format!("invalid CRL P-256 SPKI: {e}")))?;
         let sig_bytes = hex::decode(&self.signature_hex)
@@ -199,12 +209,20 @@ impl CrlBundle {
             .map_err(|e| ApiError::Ca(format!("invalid CRL P-256 signature: {e}")))?;
         let msg = Self::canonical_signing_bytes(
             self.issued_at_utc,
+            self.expires_at_utc,
             &self.revoked_serials_hex,
             &self.entries,
         )?;
         vk.verify(&msg, &sig)
             .map_err(|_| ApiError::Ca("CRL signature verification failed".to_string()))
     }
+}
+
+/// Normalizes a hex certificate serial number (lowercase, strip `0x` prefix and `:` separators).
+pub fn normalize_serial_hex(serial_hex: &str) -> String {
+    let trimmed = serial_hex.trim().to_ascii_lowercase();
+    let without_prefix = trimmed.strip_prefix("0x").unwrap_or(&trimmed);
+    without_prefix.replace(':', "")
 }
 
 /// Health endpoint response (`GET /healthz`).

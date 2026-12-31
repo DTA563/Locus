@@ -81,6 +81,13 @@ pub fn verify_x509_chain_to_pinned_roots(
         pinned_roots.push((root_bytes.as_slice(), root));
     }
 
+    // 0. Leaf certificate MUST NOT be a CA.
+    if parsed_chain[0].is_ca() {
+        return Err(ApiError::AttestationRejected(
+            "leaf attestation certificate must not be a CA".to_string(),
+        ));
+    }
+
     // Verify each link in the chain (cert[i] signed by cert[i+1]).
     for i in 0..parsed_chain.len().saturating_sub(1) {
         let child = &parsed_chain[i];
@@ -91,6 +98,7 @@ pub fn verify_x509_chain_to_pinned_roots(
                 i + 1
             )));
         }
+        verify_ca_key_usage_and_path_len(parent, i, i + 1)?;
         if child.issuer() != parent.subject() {
             return Err(ApiError::AttestationRejected(format!(
                 "issuer DN mismatch between cert {i} and cert {}",
@@ -119,8 +127,16 @@ pub fn verify_x509_chain_to_pinned_roots(
         if now_ts < root_nb || now_ts > root_na {
             continue;
         }
+        if !root_cert.is_ca() {
+            continue;
+        }
         if last_bytes == *root_bytes {
-            // Confirm self-signature on the pinned root itself.
+            // Confirm self-signature, KeyUsage, and pathLenConstraint on the pinned root itself.
+            if last_idx > 0
+                && verify_ca_key_usage_and_path_len(root_cert, last_idx - 1, last_idx).is_err()
+            {
+                continue;
+            }
             if last_cert
                 .verify_signature(Some(root_cert.public_key()))
                 .is_ok()
@@ -128,6 +144,7 @@ pub fn verify_x509_chain_to_pinned_roots(
                 return Ok(());
             }
         } else if last_cert.issuer() == root_cert.subject()
+            && verify_ca_key_usage_and_path_len(root_cert, last_idx, last_idx + 1).is_ok()
             && last_cert
                 .verify_signature(Some(root_cert.public_key()))
                 .is_ok()
@@ -139,6 +156,36 @@ pub fn verify_x509_chain_to_pinned_roots(
     Err(ApiError::AttestationRejected(
         "certificate chain does not anchor to a pinned hardware root CA".to_string(),
     ))
+}
+
+fn verify_ca_key_usage_and_path_len(
+    ca_cert: &X509Certificate<'_>,
+    subordinate_ca_count: usize,
+    cert_index: usize,
+) -> Result<(), ApiError> {
+    let ku = ca_cert
+        .key_usage()
+        .map_err(|e| ApiError::AttestationRejected(format!("invalid KeyUsage on CA cert {cert_index}: {e}")))?
+        .ok_or_else(|| {
+            ApiError::AttestationRejected(format!(
+                "missing KeyUsage extension on CA cert {cert_index}"
+            ))
+        })?;
+    if !ku.value.key_cert_sign() {
+        return Err(ApiError::AttestationRejected(format!(
+            "CA cert {cert_index} lacks keyCertSign KeyUsage"
+        )));
+    }
+    if let Ok(Some(bc)) = ca_cert.basic_constraints() {
+        if let Some(max_path_len) = bc.value.path_len_constraint {
+            if subordinate_ca_count > usize::try_from(max_path_len).unwrap_or(usize::MAX) {
+                return Err(ApiError::AttestationRejected(format!(
+                    "CA cert {cert_index} pathLenConstraint ({max_path_len}) exceeded by {subordinate_ca_count} subordinate CAs"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Extracts and validates an ECDSA P-256 SubjectPublicKeyInfo from a leaf cert DER,
@@ -193,10 +240,18 @@ pub fn read_der_element(input: &[u8]) -> Result<DerElement<'_>, ApiError> {
         u64::from(low_tag)
     } else {
         let mut tag: u64 = 0;
+        let mut first_cont = true;
         loop {
             let &byte = input.get(offset).ok_or_else(|| {
                 ApiError::AttestationRejected("truncated DER high-form tag".to_string())
             })?;
+            // X.690 8.1.2.4.2(c): leading 0x80 continuation byte is non-minimal.
+            if first_cont && byte == 0x80 {
+                return Err(ApiError::AttestationRejected(
+                    "non-minimal DER high-form tag (leading 0x80)".to_string(),
+                ));
+            }
+            first_cont = false;
             offset += 1;
             tag = tag
                 .checked_shl(7)
@@ -205,6 +260,12 @@ pub fn read_der_element(input: &[u8]) -> Result<DerElement<'_>, ApiError> {
             if (byte & 0x80) == 0 {
                 break;
             }
+        }
+        // X.690 8.1.2.4.2(b): tags < 31 MUST use short-form encoding.
+        if tag < 0x1f {
+            return Err(ApiError::AttestationRejected(
+                "non-minimal DER high-form tag (tag < 31)".to_string(),
+            ));
         }
         tag
     };
@@ -224,15 +285,27 @@ pub fn read_der_element(input: &[u8]) -> Result<DerElement<'_>, ApiError> {
             ));
         }
         let mut length = 0usize;
-        for _ in 0..count {
+        for i in 0..count {
             let &b = input.get(offset).ok_or_else(|| {
                 ApiError::AttestationRejected("truncated DER length bytes".to_string())
             })?;
+            // X.690 10.1: long-form length MUST NOT have leading 0x00 byte.
+            if i == 0 && b == 0 {
+                return Err(ApiError::AttestationRejected(
+                    "non-minimal DER length (leading zero byte)".to_string(),
+                ));
+            }
             offset += 1;
             length = length
                 .checked_shl(8)
                 .ok_or_else(|| ApiError::AttestationRejected("DER length overflow".to_string()))?
                 | usize::from(b);
+        }
+        // X.690 10.1: lengths < 128 MUST use short-form encoding.
+        if length < 0x80 {
+            return Err(ApiError::AttestationRejected(
+                "non-minimal DER long-form length (< 128)".to_string(),
+            ));
         }
         length
     };
@@ -263,6 +336,11 @@ pub fn der_to_u64(value: &[u8]) -> Result<u64, ApiError> {
     if (value[0] & 0x80) != 0 {
         return Err(ApiError::AttestationRejected(
             "negative DER integer not permitted".to_string(),
+        ));
+    }
+    if value.len() > 1 && value[0] == 0 && (value[1] & 0x80) == 0 {
+        return Err(ApiError::AttestationRejected(
+            "non-minimal DER integer (unnecessary leading zero)".to_string(),
         ));
     }
     let trimmed = if value.len() > 1 && value[0] == 0 {

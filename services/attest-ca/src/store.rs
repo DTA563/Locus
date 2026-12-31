@@ -10,7 +10,9 @@ use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
 use crate::error::ApiError;
-use crate::types::{hash_recovery_code, CrlEntry, IssuedCertificateRecord, Platform};
+use crate::types::{
+    hash_recovery_code, normalize_serial_hex, CrlEntry, IssuedCertificateRecord, Platform,
+};
 
 /// Storage trait backing challenge issuance, atomic single-use nonce consumption,
 /// issued certificate persistence, and recovery-code-gated revocation.
@@ -107,7 +109,7 @@ impl AttestStore for InMemoryStore {
     }
 
     async fn insert_certificate(&self, record: IssuedCertificateRecord) -> Result<(), ApiError> {
-        let key = record.serial_hex.trim().to_ascii_lowercase();
+        let key = normalize_serial_hex(&record.serial_hex);
         let mut guard = self.inner.write().await;
         if guard.certificates.contains_key(&key) {
             return Err(ApiError::Storage("duplicate certificate serial".to_string()));
@@ -123,7 +125,7 @@ impl AttestStore for InMemoryStore {
         reason: &str,
         now_utc: u64,
     ) -> Result<CrlEntry, ApiError> {
-        let key = serial_hex.trim().to_ascii_lowercase();
+        let key = normalize_serial_hex(serial_hex);
         let provided_hash = hash_recovery_code(recovery_code);
         let mut guard = self.inner.write().await;
         let Some(record) = guard.certificates.get_mut(&key) else {
@@ -231,7 +233,7 @@ impl AttestStore for PostgresStore {
     }
 
     async fn insert_certificate(&self, record: IssuedCertificateRecord) -> Result<(), ApiError> {
-        let serial = record.serial_hex.trim().to_ascii_lowercase();
+        let serial = normalize_serial_hex(&record.serial_hex);
         let issued_at = unix_to_offset(record.issued_at_utc)?;
         let expires_at = unix_to_offset(record.expires_at_utc)?;
         let platform_str = Platform::parse(record.platform.as_str())?.as_str();
@@ -259,7 +261,7 @@ impl AttestStore for PostgresStore {
         reason: &str,
         now_utc: u64,
     ) -> Result<CrlEntry, ApiError> {
-        let serial = serial_hex.trim().to_ascii_lowercase();
+        let serial = normalize_serial_hex(serial_hex);
         let provided_hash = hash_recovery_code(recovery_code);
         let row = sqlx::query(
             "SELECT recovery_code_hash, revoked_at, revocation_reason

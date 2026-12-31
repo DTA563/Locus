@@ -119,6 +119,11 @@ impl LocusIntermediateCa {
         now_utc: OffsetDateTime,
         ttl_days: u64,
     ) -> Result<IssuedCertificate, ApiError> {
+        if ttl_days == 0 || ttl_days > 30 {
+            return Err(ApiError::Ca(format!(
+                "leaf cert TTL must be between 1 and 30 days (got {ttl_days})"
+            )));
+        }
         // Validate the device SPKI parses cleanly as a P-256 public key.
         let device_vk = p256::ecdsa::VerifyingKey::from_public_key_der(device_spki_der)
             .map_err(|e| ApiError::AttestationRejected(format!("device key is not P-256: {e}")))?;
@@ -178,19 +183,32 @@ impl LocusIntermediateCa {
     }
 
     /// Signs a deterministic `CrlBundle` compatible with `locus_core::CrlSnapshot`.
-    pub fn sign_crl(&self, mut entries: Vec<CrlEntry>, issued_at_utc: u64) -> Result<CrlBundle, ApiError> {
+    pub fn sign_crl(
+        &self,
+        mut entries: Vec<CrlEntry>,
+        issued_at_utc: u64,
+        ttl_seconds: u64,
+    ) -> Result<CrlBundle, ApiError> {
         entries.sort_by(|a, b| a.serial_hex.cmp(&b.serial_hex));
         let revoked_serials_hex: Vec<String> = entries
             .iter()
             .map(|e| e.serial_hex.to_ascii_lowercase())
             .collect();
-        let payload =
-            CrlBundle::canonical_signing_bytes(issued_at_utc, &revoked_serials_hex, &entries)?;
+        let expires_at_utc = issued_at_utc
+            .checked_add(ttl_seconds.max(1))
+            .ok_or_else(|| ApiError::Ca("CRL expiry timestamp overflow".to_string()))?;
+        let payload = CrlBundle::canonical_signing_bytes(
+            issued_at_utc,
+            expires_at_utc,
+            &revoked_serials_hex,
+            &entries,
+        )?;
         let sig: Signature = self.signing_key.sign(&payload);
         Ok(CrlBundle {
             revoked_serials_hex,
             entries,
             issued_at_utc,
+            expires_at_utc,
             issuer_ca_pubkey_spki_der_hex: hex::encode(&self.public_key_spki_der),
             signature_hex: hex::encode(sig.to_bytes()),
         })

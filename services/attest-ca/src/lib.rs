@@ -13,7 +13,7 @@ pub mod types;
 pub use ca::{IssuedCertificate, LocusIntermediateCa};
 pub use config::{
     ServiceConfig, APPLE_AAGUID_DEVELOPMENT, APPLE_AAGUID_PRODUCTION,
-    DEFAULT_CHALLENGE_TTL_SECONDS, DEFAULT_LEAF_CERT_TTL_DAYS,
+    DEFAULT_CHALLENGE_TTL_SECONDS, DEFAULT_CRL_TTL_SECONDS, DEFAULT_LEAF_CERT_TTL_DAYS,
 };
 pub use error::ApiError;
 pub use routes::{build_router, AppState, Clock, SystemClock};

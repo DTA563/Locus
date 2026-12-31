@@ -16,9 +16,10 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use attest_ca::attest::android::{
-    Es256PlayIntegrityVerifier, ANDROID_KEY_ATTESTATION_OID, SECURITY_LEVEL_SOFTWARE,
-    SECURITY_LEVEL_STRONGBOX, SECURITY_LEVEL_TEE, VERIFIED_BOOT_VERIFIED,
+    Es256PlayIntegrityVerifier, ANDROID_KEY_ATTESTATION_OID, KEY_ORIGIN_GENERATED,
+    SECURITY_LEVEL_SOFTWARE, SECURITY_LEVEL_STRONGBOX, SECURITY_LEVEL_TEE, VERIFIED_BOOT_VERIFIED,
 };
+use attest_ca::attest::{der_to_u64, read_der_element};
 use attest_ca::attest::ios::APPLE_APP_ATTEST_NONCE_OID;
 use attest_ca::config::{
     ServiceConfig, APPLE_AAGUID_DEVELOPMENT, APPLE_AAGUID_PRODUCTION,
@@ -303,6 +304,61 @@ fn oid_components(oid: &str) -> Vec<u64> {
     oid.split('.').map(|s| s.parse().unwrap()).collect()
 }
 
+struct AndroidExtOpts<'a> {
+    attestation_security_level: u64,
+    keymaster_security_level: u64,
+    challenge: &'a [u8],
+    device_locked: bool,
+    verified_boot_state: u64,
+    origin: Option<u64>,
+    duplicate_rot: bool,
+    duplicate_origin: bool,
+}
+
+fn build_android_key_description_opts(opts: AndroidExtOpts<'_>) -> Vec<u8> {
+    let mut tee_fields = Vec::new();
+    if let Some(orig) = opts.origin {
+        let orig_int = der_int(orig as u8);
+        // [702] EXPLICIT => 0xbf 0x85 0x3e
+        let mut orig_tagged = vec![0xbf, 0x85, 0x3e];
+        der_len(orig_int.len(), &mut orig_tagged);
+        orig_tagged.extend_from_slice(&orig_int);
+        tee_fields.push(orig_tagged.clone());
+        if opts.duplicate_origin {
+            tee_fields.push(orig_tagged);
+        }
+    }
+
+    let rot_seq = der_seq(&[
+        der_octet(&[0xab; 32]),
+        der_bool(opts.device_locked),
+        der_enum(opts.verified_boot_state as u8),
+        der_octet(&[0xcd; 32]),
+    ]);
+    // [704] EXPLICIT => 0xbf 0x85 0x40
+    let mut rot_tagged = vec![0xbf, 0x85, 0x40];
+    der_len(rot_seq.len(), &mut rot_tagged);
+    rot_tagged.extend_from_slice(&rot_seq);
+    tee_fields.push(rot_tagged.clone());
+    if opts.duplicate_rot {
+        tee_fields.push(rot_tagged);
+    }
+
+    let software_enforced = der_seq(&[]);
+    let tee_enforced = der_seq(&tee_fields);
+
+    der_seq(&[
+        der_int(4), // attestationVersion
+        der_enum(opts.attestation_security_level as u8),
+        der_int(4), // keymasterVersion
+        der_enum(opts.keymaster_security_level as u8),
+        der_octet(opts.challenge),
+        der_octet(&[]),
+        software_enforced,
+        tee_enforced,
+    ])
+}
+
 fn build_android_key_description(
     attestation_security_level: u64,
     keymaster_security_level: u64,
@@ -310,40 +366,23 @@ fn build_android_key_description(
     device_locked: bool,
     verified_boot_state: u64,
 ) -> Vec<u8> {
-    let rot_seq = der_seq(&[
-        der_octet(&[0xab; 32]),
-        der_bool(device_locked),
-        der_enum(verified_boot_state as u8),
-        der_octet(&[0xcd; 32]),
-    ]);
-    // [704] EXPLICIT => 0xbf 0x85 0x40
-    let mut rot_tagged = vec![0xbf, 0x85, 0x40];
-    der_len(rot_seq.len(), &mut rot_tagged);
-    rot_tagged.extend_from_slice(&rot_seq);
-
-    let software_enforced = der_seq(&[]);
-    let tee_enforced = der_seq(&[rot_tagged]);
-
-    der_seq(&[
-        der_int(4), // attestationVersion
-        der_enum(attestation_security_level as u8),
-        der_int(4), // keymasterVersion
-        der_enum(keymaster_security_level as u8),
-        der_octet(challenge),
-        der_octet(&[]),
-        software_enforced,
-        tee_enforced,
-    ])
+    build_android_key_description_opts(AndroidExtOpts {
+        attestation_security_level,
+        keymaster_security_level,
+        challenge,
+        device_locked,
+        verified_boot_state,
+        origin: Some(KEY_ORIGIN_GENERATED),
+        duplicate_rot: false,
+        duplicate_origin: false,
+    })
 }
 
-fn build_android_chain(
+fn build_android_chain_with_ext(
     root: &(Certificate, KeyPair),
     now: OffsetDateTime,
-    att_sec: u64,
-    km_sec: u64,
-    challenge: &[u8],
-    device_locked: bool,
-    verified_boot_state: u64,
+    ext_der: Vec<u8>,
+    leaf_is_ca: bool,
 ) -> (Vec<String>, KeyPair) {
     let (inter_cert, inter_key) = make_signed_ca("Android Attest Intermediate", &root.0, &root.1, now);
     let device_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
@@ -352,16 +391,13 @@ fn build_android_chain(
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, "Android Keystore Key");
     params.distinguished_name = dn;
-    params.is_ca = IsCa::NoCa;
+    params.is_ca = if leaf_is_ca {
+        IsCa::Ca(BasicConstraints::Constrained(0))
+    } else {
+        IsCa::NoCa
+    };
     params.not_before = now - Duration::minutes(5);
     params.not_after = now + Duration::days(1);
-    let ext_der = build_android_key_description(
-        att_sec,
-        km_sec,
-        challenge,
-        device_locked,
-        verified_boot_state,
-    );
     params.custom_extensions.push(CustomExtension::from_oid_content(
         &oid_components(ANDROID_KEY_ATTESTATION_OID),
         ext_der,
@@ -374,6 +410,25 @@ fn build_android_chain(
         BASE64_STD.encode(root.0.der()),
     ];
     (chain, device_key)
+}
+
+fn build_android_chain(
+    root: &(Certificate, KeyPair),
+    now: OffsetDateTime,
+    att_sec: u64,
+    km_sec: u64,
+    challenge: &[u8],
+    device_locked: bool,
+    verified_boot_state: u64,
+) -> (Vec<String>, KeyPair) {
+    let ext_der = build_android_key_description(
+        att_sec,
+        km_sec,
+        challenge,
+        device_locked,
+        verified_boot_state,
+    );
+    build_android_chain_with_ext(root, now, ext_der, false)
 }
 
 #[derive(Clone)]
@@ -657,7 +712,11 @@ async fn android_strongbox_enroll_signs_c2pa_and_verifies_and_revokes() {
     let (crl_status, crl_json) = h.call_json(Method::GET, "/v1/crl", None).await;
     assert_eq!(crl_status, StatusCode::OK);
     let bundle: CrlBundle = serde_json::from_value(crl_json.clone()).unwrap();
+    assert!(bundle.expires_at_utc > bundle.issued_at_utc);
     bundle.verify_signature(&h.locus_inter_spki_der).expect("valid CRL signature");
+    let mut tampered = bundle.clone();
+    tampered.expires_at_utc += 3600;
+    assert!(tampered.verify_signature(&h.locus_inter_spki_der).is_err());
     assert!(bundle.revoked_serials_hex.contains(&enrolled.serial_hex));
 
     // Must deserialize directly as locus_core::CrlSnapshot and fail closed verify_asset.
@@ -1164,4 +1223,167 @@ async fn ios_rejects_bad_cbor_wrong_rpid_bad_nonce_nonzero_count_wrong_aaguid_an
         )
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
+}
+
+#[tokio::test]
+async fn android_rejects_imported_key_missing_origin_duplicate_tags_ca_leaf_and_nonminimal_der() {
+    let h = TestHarness::new(false);
+
+    // Imported key (origin == 2) MUST be rejected.
+    let (ch, nonce) = h.issue_challenge().await;
+    let ext = build_android_key_description_opts(AndroidExtOpts {
+        attestation_security_level: SECURITY_LEVEL_STRONGBOX,
+        keymaster_security_level: SECURITY_LEVEL_STRONGBOX,
+        challenge: &nonce,
+        device_locked: true,
+        verified_boot_state: VERIFIED_BOOT_VERIFIED,
+        origin: Some(2),
+        duplicate_rot: false,
+        duplicate_origin: false,
+    });
+    let (chain, _) = build_android_chain_with_ext(&h.google_root, h.clock.now_utc(), ext, false);
+    let pi = h.sign_play_integrity_jws(&nonce, TEST_ANDROID_PKG, "PLAY_RECOGNIZED", &["MEETS_STRONG_INTEGRITY"], Some(false));
+    let (s, j) = h
+        .call_json(
+            Method::POST,
+            "/v1/attest/enroll",
+            Some(serde_json::to_value(EnrollRequest {
+                nonce_b64: ch.nonce_b64,
+                attestation: AttestationProof::Android(AndroidAttestationPayload {
+                    cert_chain_der_b64: chain,
+                    play_integrity_token: pi,
+                    location_is_mock: Some(false),
+                    signing_public_key_spki_b64: None,
+                }),
+            }).unwrap()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
+
+    // Missing origin [702] MUST be rejected.
+    let (ch, nonce) = h.issue_challenge().await;
+    let ext = build_android_key_description_opts(AndroidExtOpts {
+        attestation_security_level: SECURITY_LEVEL_STRONGBOX,
+        keymaster_security_level: SECURITY_LEVEL_STRONGBOX,
+        challenge: &nonce,
+        device_locked: true,
+        verified_boot_state: VERIFIED_BOOT_VERIFIED,
+        origin: None,
+        duplicate_rot: false,
+        duplicate_origin: false,
+    });
+    let (chain, _) = build_android_chain_with_ext(&h.google_root, h.clock.now_utc(), ext, false);
+    let pi = h.sign_play_integrity_jws(&nonce, TEST_ANDROID_PKG, "PLAY_RECOGNIZED", &["MEETS_STRONG_INTEGRITY"], Some(false));
+    let (s, j) = h
+        .call_json(
+            Method::POST,
+            "/v1/attest/enroll",
+            Some(serde_json::to_value(EnrollRequest {
+                nonce_b64: ch.nonce_b64,
+                attestation: AttestationProof::Android(AndroidAttestationPayload {
+                    cert_chain_der_b64: chain,
+                    play_integrity_token: pi,
+                    location_is_mock: Some(false),
+                    signing_public_key_spki_b64: None,
+                }),
+            }).unwrap()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
+
+    // Duplicate rootOfTrust [704] tag MUST be rejected.
+    let (ch, nonce) = h.issue_challenge().await;
+    let ext = build_android_key_description_opts(AndroidExtOpts {
+        attestation_security_level: SECURITY_LEVEL_STRONGBOX,
+        keymaster_security_level: SECURITY_LEVEL_STRONGBOX,
+        challenge: &nonce,
+        device_locked: true,
+        verified_boot_state: VERIFIED_BOOT_VERIFIED,
+        origin: Some(KEY_ORIGIN_GENERATED),
+        duplicate_rot: true,
+        duplicate_origin: false,
+    });
+    let (chain, _) = build_android_chain_with_ext(&h.google_root, h.clock.now_utc(), ext, false);
+    let pi = h.sign_play_integrity_jws(&nonce, TEST_ANDROID_PKG, "PLAY_RECOGNIZED", &["MEETS_STRONG_INTEGRITY"], Some(false));
+    let (s, j) = h
+        .call_json(
+            Method::POST,
+            "/v1/attest/enroll",
+            Some(serde_json::to_value(EnrollRequest {
+                nonce_b64: ch.nonce_b64,
+                attestation: AttestationProof::Android(AndroidAttestationPayload {
+                    cert_chain_der_b64: chain,
+                    play_integrity_token: pi,
+                    location_is_mock: Some(false),
+                    signing_public_key_spki_b64: None,
+                }),
+            }).unwrap()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
+
+    // Duplicate origin [702] tag MUST be rejected.
+    let (ch, nonce) = h.issue_challenge().await;
+    let ext = build_android_key_description_opts(AndroidExtOpts {
+        attestation_security_level: SECURITY_LEVEL_STRONGBOX,
+        keymaster_security_level: SECURITY_LEVEL_STRONGBOX,
+        challenge: &nonce,
+        device_locked: true,
+        verified_boot_state: VERIFIED_BOOT_VERIFIED,
+        origin: Some(KEY_ORIGIN_GENERATED),
+        duplicate_rot: false,
+        duplicate_origin: true,
+    });
+    let (chain, _) = build_android_chain_with_ext(&h.google_root, h.clock.now_utc(), ext, false);
+    let pi = h.sign_play_integrity_jws(&nonce, TEST_ANDROID_PKG, "PLAY_RECOGNIZED", &["MEETS_STRONG_INTEGRITY"], Some(false));
+    let (s, j) = h
+        .call_json(
+            Method::POST,
+            "/v1/attest/enroll",
+            Some(serde_json::to_value(EnrollRequest {
+                nonce_b64: ch.nonce_b64,
+                attestation: AttestationProof::Android(AndroidAttestationPayload {
+                    cert_chain_der_b64: chain,
+                    play_integrity_token: pi,
+                    location_is_mock: Some(false),
+                    signing_public_key_spki_b64: None,
+                }),
+            }).unwrap()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
+
+    // CA-flagged leaf certificate MUST be rejected.
+    let (ch, nonce) = h.issue_challenge().await;
+    let ext = build_android_key_description(
+        SECURITY_LEVEL_STRONGBOX,
+        SECURITY_LEVEL_STRONGBOX,
+        &nonce,
+        true,
+        VERIFIED_BOOT_VERIFIED,
+    );
+    let (chain, _) = build_android_chain_with_ext(&h.google_root, h.clock.now_utc(), ext, true);
+    let pi = h.sign_play_integrity_jws(&nonce, TEST_ANDROID_PKG, "PLAY_RECOGNIZED", &["MEETS_STRONG_INTEGRITY"], Some(false));
+    let (s, j) = h
+        .call_json(
+            Method::POST,
+            "/v1/attest/enroll",
+            Some(serde_json::to_value(EnrollRequest {
+                nonce_b64: ch.nonce_b64,
+                attestation: AttestationProof::Android(AndroidAttestationPayload {
+                    cert_chain_der_b64: chain,
+                    play_integrity_token: pi,
+                    location_is_mock: Some(false),
+                    signing_public_key_spki_b64: None,
+                }),
+            }).unwrap()),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
+
+    // Non-minimal DER encodings MUST be rejected.
+    assert!(read_der_element(&[0xbf, 0x80, 0x01, 0x00]).is_err());
+    assert!(read_der_element(&[0xbf, 0x05, 0x00]).is_err());
+    assert!(read_der_element(&[0x04, 0x81, 0x01, 0xaa]).is_err());
+    assert!(der_to_u64(&[0x00, 0x01]).is_err());
 }
