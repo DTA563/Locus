@@ -7,9 +7,10 @@
 use std::path::PathBuf;
 
 use locus_core::{
-    build_context, c2pa_engine::create_unredacted_leak_fixture, create_edited_manifest,
-    redact_location_update, sign_initial_capture, CaptureCommitments, GeoRadiusAssertion,
-    LocusProofSidecar, PixelEditAssertion, RawLocationAssertion, TestPki, TsaStatus,
+    build_context, build_context_with_signer, c2pa_engine::create_unredacted_leak_fixture,
+    create_edited_manifest, redact_location_update, sign_initial_capture, CaptureCommitments,
+    GeoRadiusAssertion, LocusProofSidecar, PixelEditAssertion, RawLocationAssertion, TestPki,
+    TsaStatus,
 };
 use locus_zk::{
     apply_crop_and_blur, commit_original_image, decode_rgb, encode_jpeg_q100, fr_to_hex,
@@ -44,8 +45,12 @@ fn main() {
     std::fs::create_dir_all(&out_dir).expect("create fixtures/adversarial");
 
     let pki = TestPki::generate(&[0x10, 0x20, 0x30, 0x40]).expect("generate test PKI");
-    let signer = pki.build_signer().expect("build signer");
-    let ctx = build_context(&pki.root_ca_pem, Some(signer)).expect("build c2pa Context");
+    let tsa_signer = pki.build_signer_with_tsa().expect("build TSA signer");
+    let ctx = build_context_with_signer(&pki.root_ca_pem, None, Some(tsa_signer))
+        .expect("build c2pa Context with TSA");
+    let offline_signer = pki.build_signer().expect("build offline signer");
+    let offline_ctx =
+        build_context(&pki.root_ca_pem, Some(offline_signer)).expect("build offline c2pa Context");
 
     std::fs::write(out_dir.join("test_root_ca.pem"), &pki.root_ca_pem)
         .expect("write test_root_ca.pem");
@@ -56,14 +61,14 @@ fn main() {
         z: 1_000_000,
     };
     let inside_point = EcefPoint {
-        x: 6_354_999,
-        y: 830_000,
-        z: 1_000_000,
+        x: 6_353_000,
+        y: 832_000,
+        z: 1_003_000,
     };
     let outside_point = EcefPoint {
         x: 6_355_001,
-        y: 830_000,
-        z: 1_000_000,
+        y: 831_111,
+        z: 1_002_222,
     };
     let t_cap = 1_798_671_600u64;
     let t_min = 1_798_670_000u64;
@@ -89,7 +94,6 @@ fn main() {
         tile_merkle_root: fr_to_hex(grid_a.root),
         tsa_status: TsaStatus::Verified,
         tsa_timestamp_utc: Some(t_cap + 12),
-        captured_at_utc: t_cap,
         cert_serial_hex: pki.leaf_serial_hex.clone(),
     };
 
@@ -183,16 +187,17 @@ fn main() {
         valid_cropped_blurred.len()
     );
 
-    // 4. offline_pending_tsa.jpg
+    // 4. offline_pending_tsa.jpg (signed without sigTst using offline_ctx)
     let comm_offline = CaptureCommitments {
         tsa_status: TsaStatus::PendingOffline,
         tsa_timestamp_utc: None,
         ..comm_a.clone()
     };
-    let offline_initial =
-        sign_initial_capture(&ctx, &photo_a_jpg, &raw_a, &comm_offline).expect("sign offline");
-    let offline_pending = redact_location_update(&ctx, &offline_initial, &raw_a, &geo_assertion_a)
-        .expect("redact offline_pending_tsa.jpg");
+    let offline_initial = sign_initial_capture(&offline_ctx, &photo_a_jpg, &raw_a, &comm_offline)
+        .expect("sign offline");
+    let offline_pending =
+        redact_location_update(&offline_ctx, &offline_initial, &raw_a, &geo_assertion_a)
+            .expect("redact offline_pending_tsa.jpg");
     std::fs::write(out_dir.join("offline_pending_tsa.jpg"), &offline_pending).unwrap();
     println!(
         "wrote offline_pending_tsa.jpg ({} bytes)",

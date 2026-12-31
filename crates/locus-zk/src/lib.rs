@@ -7,6 +7,7 @@ pub mod poseidon2;
 pub mod poseidon2_constants;
 pub mod tiles;
 pub mod verifier;
+pub mod vk;
 
 pub use commitment::{GeoRadiusWitnessInput, LocationWitness};
 pub use ecef::{
@@ -23,3 +24,7 @@ pub use tiles::{
     GRID_H, GRID_W, IMAGE_SIZE, NUM_TILES, TILE_SIZE,
 };
 pub use verifier::{prove_circuit, NodeBbVerifier, ProofArtifact};
+pub use vk::{
+    pinned_vk_hex, pinned_vk_sha256_hex, verify_pinned_vk, GEO_RADIUS_VK_SHA256_HEX,
+    PINNED_VKS_JSON, PIXEL_EDIT_VK_SHA256_HEX,
+};

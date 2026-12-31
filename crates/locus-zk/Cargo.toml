@@ -17,4 +17,5 @@ serde_json = "1"
 sha2 = "0.10"
 
 [dev-dependencies]
+c2pa = { version = "0.92", default-features = false, features = ["rust_native_crypto"] }
 locus-core = { path = "../locus-core", features = ["test-pki"] }
