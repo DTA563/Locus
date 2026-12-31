@@ -8,33 +8,57 @@ import {
   Noir,
 } from './lib.mjs';
 
+function readStdinUtf8() {
+  return fs.readFileSync(0, 'utf8');
+}
+
 async function main() {
   const [, , cmd, arg1, arg2, arg3] = process.argv;
 
   if (cmd === 'prove') {
-    if (!arg1 || !arg2 || !arg3) {
-      throw new Error('Usage: prove <geo_radius|pixel_edit> <input.json> <output.json>');
+    if (!arg1) {
+      throw new Error('Usage: prove <geo_radius|pixel_edit> [input.json|-] [output.json|-]');
     }
+    const writeToStdout = !arg3 || arg3 === '-';
+    const realStdoutWrite = process.stdout.write.bind(process.stdout);
+    const origLog = console.log;
+    if (writeToStdout) {
+      // Keep stdout strictly pure JSON; route noir_wasm/bb.js logs to stderr.
+      console.log = (...args) => console.error(...args);
+      process.stdout.write = process.stderr.write.bind(process.stderr);
+    }
+    const inputRaw = !arg2 || arg2 === '-' ? readStdinUtf8() : fs.readFileSync(arg2, 'utf8');
+    const inputs = JSON.parse(inputRaw);
     const program = await compileCircuit(arg1);
-    const inputs = JSON.parse(fs.readFileSync(arg2, 'utf8'));
     const api = await createBbApi();
+    let outputJson;
     try {
       const artifact = await generateProof(program, inputs, api);
-      fs.writeFileSync(arg3, JSON.stringify(artifact, null, 2));
+      outputJson = JSON.stringify(artifact, null, 2);
     } finally {
       await api.destroy();
+      if (writeToStdout) {
+        console.log = origLog;
+        process.stdout.write = realStdoutWrite;
+      }
+    }
+    if (writeToStdout) {
+      realStdoutWrite(outputJson);
+    } else {
+      fs.writeFileSync(arg3, outputJson);
     }
     return;
   }
 
   if (cmd === 'verify') {
-    if (!arg1 || !arg2) {
-      throw new Error('Usage: verify <geo_radius|pixel_edit> <proof.json>');
+    if (!arg1) {
+      throw new Error('Usage: verify <geo_radius|pixel_edit> [proof.json|-]');
     }
-    const artifact = JSON.parse(fs.readFileSync(arg2, 'utf8'));
+    const proofRaw = !arg2 || arg2 === '-' ? readStdinUtf8() : fs.readFileSync(arg2, 'utf8');
+    const artifact = JSON.parse(proofRaw);
     const api = await createBbApi();
     try {
-      const ok = await verifyProofArtifact(artifact, api);
+      const ok = await verifyProofArtifact(arg1, artifact, api);
       if (!ok) {
         console.error(`INVALID UltraHonk proof for ${arg1}`);
         process.exit(2);
