@@ -3,6 +3,7 @@
 //! Governance invariant: always instantiate and pass `c2pa::Context` explicitly.
 //! Never invoke legacy global configuration helpers.
 
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -11,30 +12,38 @@ use c2pa::{
     settings::Settings,
     validation_results::ValidationState,
     Builder, BuilderIntent, CallbackSigner, Context, DigitalSourceType, Manifest, Reader,
+    Relationship, Signer,
 };
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use x509_parser::pem::Pem;
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::types::{
-    CaptureCommitments, CrlSnapshot, GeoRadiusAssertion, LocusError, LocusProofSidecar,
-    PixelEditAssertion, PrivacyMode, RawLocationAssertion, TsaStatus, Verdict, VerificationReport,
-    ASSERTION_CAPTURE_COMMITMENTS, ASSERTION_RAW_LOCATION, ASSERTION_ZK_GEO_RADIUS,
-    ASSERTION_ZK_PIXEL_EDIT,
+    bn254_fr_eq, normalize_cert_serial_hex, CaptureCommitments, CrlSnapshot, GeoRadiusAssertion,
+    LocusError, LocusProofSidecar, PixelEditAssertion, PrivacyMode, RawLocationAssertion,
+    TsaStatus, Verdict, VerificationReport, ASSERTION_CAPTURE_COMMITMENTS, ASSERTION_RAW_LOCATION,
+    ASSERTION_ZK_GEO_RADIUS, ASSERTION_ZK_PIXEL_EDIT,
 };
 use crate::verifier_trait::ZkProofVerifier;
 
-/// Constructs a thread-safe shared `c2pa::Context` pinned to `trust_anchor_pem`.
-pub fn build_context(
+/// Constructs a thread-safe shared `c2pa::Context` pinned to `trust_anchor_pem`
+/// and `tsa_trust_anchor_pem` (defaults to `trust_anchor_pem` when `None`),
+/// with RFC 3161 timestamp trust verification enabled.
+pub fn build_context_with_signer<S: Signer + Send + Sync + 'static>(
     trust_anchor_pem: &str,
-    signer: Option<CallbackSigner>,
+    tsa_trust_anchor_pem: Option<&str>,
+    signer: Option<S>,
 ) -> Result<Arc<Context>, LocusError> {
+    let tsa_pem = tsa_trust_anchor_pem.unwrap_or(trust_anchor_pem);
     let settings_json = json!({
         "version": 1,
         "verify": {
             "verify_after_reading": true,
             "verify_after_sign": true,
             "verify_trust": true,
-            "verify_timestamp_trust": false,
+            "verify_timestamp_trust": true,
             "ocsp_fetch": false,
             "remote_manifest_fetch": false,
             "skip_ingredient_conflict_resolution": false
@@ -45,6 +54,11 @@ pub fn build_context(
                     "trust_uri": "https://locus.dev/local-pinned-roots",
                     "trust_kind": "manifest",
                     "trust_anchors": trust_anchor_pem
+                },
+                {
+                    "trust_uri": "https://locus.dev/local-pinned-tsa-roots",
+                    "trust_kind": "tsa",
+                    "trust_anchors": tsa_pem
                 }
             ]
         },
@@ -75,21 +89,138 @@ pub fn build_context(
     Ok(ctx.into_shared())
 }
 
-/// Scans serialized output bytes for any forbidden raw GPS/salt strings.
-pub fn assert_no_witness_leak(output_bytes: &[u8], forbidden: &[String]) -> Result<(), LocusError> {
+/// Constructs a thread-safe shared `c2pa::Context` pinned to `trust_anchor_pem`.
+pub fn build_context(
+    trust_anchor_pem: &str,
+    signer: Option<CallbackSigner>,
+) -> Result<Arc<Context>, LocusError> {
+    build_context_with_signer(trust_anchor_pem, None, signer)
+}
+
+/// Scans serialized output bytes for any forbidden raw GPS/salt byte patterns.
+pub fn assert_no_witness_leak_bytes(
+    output_bytes: &[u8],
+    forbidden: &[Vec<u8>],
+) -> Result<(), LocusError> {
     for needle in forbidden {
         if needle.is_empty() {
             continue;
         }
-        let nb = needle.as_bytes();
-        if output_bytes.windows(nb.len()).any(|w| w == nb) {
+        if output_bytes.windows(needle.len()).any(|w| w == needle.as_slice()) {
             return Err(LocusError::WitnessLeakDetected(format!(
-                "raw witness token leaked into output bytes ({} bytes)",
-                nb.len()
+                "raw witness byte pattern leaked into output bytes ({} bytes)",
+                needle.len()
             )));
         }
     }
     Ok(())
+}
+
+/// Scans serialized output bytes for any forbidden raw GPS/salt ASCII strings.
+pub fn assert_no_witness_leak(output_bytes: &[u8], forbidden: &[String]) -> Result<(), LocusError> {
+    let raw: Vec<Vec<u8>> = forbidden.iter().map(|s| s.as_bytes().to_vec()).collect();
+    assert_no_witness_leak_bytes(output_bytes, &raw)
+}
+
+fn assertion_url_matches_label(url: &str, label: &str) -> bool {
+    let tail = url.rsplit('/').next().unwrap_or(url);
+    tail == label || tail.starts_with(&format!("{label}__"))
+}
+
+fn matching_assertion_urls(manifest: &Manifest, label: &str) -> Vec<String> {
+    manifest
+        .assertion_references()
+        .filter(|r| assertion_url_matches_label(&r.url(), label))
+        .map(|r| r.url())
+        .collect()
+}
+
+fn collect_redacted_uris(reader: &Reader) -> HashSet<String> {
+    let mut redacted = HashSet::new();
+    for manifest in reader.iter_manifests() {
+        if let Some(uris) = manifest.redactions() {
+            for uri in uris {
+                redacted.insert(uri.clone());
+            }
+        }
+    }
+    redacted
+}
+
+fn manifest_has_unredacted_raw_location(manifest: &Manifest, redacted_uris: &HashSet<String>) -> bool {
+    let urls = matching_assertion_urls(manifest, ASSERTION_RAW_LOCATION);
+    if urls.is_empty() {
+        return false;
+    }
+    // 1. If any matching org.locus.raw_location reference was NOT declared redacted,
+    //    fail closed immediately (catches malformed unredacted assertions too).
+    if urls.iter().any(|u| !redacted_uris.contains(u)) {
+        return true;
+    }
+    // 2. Even if declared redacted, fail closed if payload data still deserializes
+    //    as generic JSON/CBOR Value (catches fake redaction claims).
+    manifest
+        .find_assertion::<serde_json::Value>(ASSERTION_RAW_LOCATION)
+        .is_ok()
+}
+
+fn store_has_unredacted_raw_location(reader: &Reader) -> bool {
+    let redacted_uris = collect_redacted_uris(reader);
+    reader
+        .iter_manifests()
+        .any(|m| manifest_has_unredacted_raw_location(m, &redacted_uris))
+}
+
+fn load_unique_assertion<T: DeserializeOwned>(
+    manifest: &Manifest,
+    label: &str,
+) -> Result<Option<T>, LocusError> {
+    let matches = matching_assertion_urls(manifest, label);
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    if matches.len() > 1 {
+        return Err(LocusError::InvalidManifest(format!(
+            "duplicate {label} assertions found ({})",
+            matches.len()
+        )));
+    }
+    let parsed = manifest
+        .find_assertion::<T>(label)
+        .map_err(|e| LocusError::InvalidManifest(format!("malformed {label} assertion: {e}")))?;
+    Ok(Some(parsed))
+}
+
+fn assert_redacted_output_clean(
+    context: &Arc<Context>,
+    out_bytes: &[u8],
+    raw_location: &RawLocationAssertion,
+) -> Result<(), LocusError> {
+    assert_no_witness_leak_bytes(out_bytes, &raw_location.forbidden_leak_bytes())?;
+
+    let mut check_cursor = Cursor::new(out_bytes);
+    let check_reader = Reader::from_shared_context(context)
+        .with_stream("image/jpeg", &mut check_cursor)
+        .map_err(|e| LocusError::InvalidManifest(format!("redacted output re-parse failed: {e}")))?;
+    if store_has_unredacted_raw_location(&check_reader) {
+        return Err(LocusError::WitnessLeakDetected(format!(
+            "{ASSERTION_RAW_LOCATION} assertion still present after redaction"
+        )));
+    }
+    Ok(())
+}
+
+fn collect_raw_location_uris_in_chain(reader: &Reader) -> Vec<String> {
+    let mut uris = Vec::new();
+    let mut seen = HashSet::new();
+    for manifest in reader.iter_manifests() {
+        for uri in matching_assertion_urls(manifest, ASSERTION_RAW_LOCATION) {
+            if seen.insert(uri.clone()) {
+                uris.push(uri);
+            }
+        }
+    }
+    uris
 }
 
 /// Signs an initial capture JPEG with `org.locus.raw_location` and
@@ -118,8 +249,9 @@ pub fn sign_initial_capture(
     Ok(dst.into_inner())
 }
 
-/// Creates a C2PA v2 Update Manifest that hard-redacts `org.locus.raw_location`,
-/// attaches `org.locus.zk.geo_radius`, and verifies zero witness bytes survive.
+/// Creates a C2PA v2 Update Manifest that hard-redacts ALL `org.locus.raw_location`
+/// assertions, attaches `org.locus.zk.geo_radius`, and verifies zero witness bytes
+/// and zero `org.locus.raw_location` references survive re-parsing.
 pub fn redact_location_update(
     context: &Arc<Context>,
     signed_parent_jpeg: &[u8],
@@ -130,31 +262,26 @@ pub fn redact_location_update(
     let reader = Reader::from_shared_context(context)
         .with_stream("image/jpeg", &mut read_cursor)
         .map_err(|e| LocusError::InvalidManifest(format!("parent read failed: {e}")))?;
-    let active = reader
-        .active_manifest()
-        .ok_or_else(|| LocusError::InvalidManifest("missing parent manifest".to_string()))?;
-
-    let raw_uri = active
-        .assertion_references()
-        .find(|r| r.url().contains(ASSERTION_RAW_LOCATION))
-        .map(|r| r.url())
-        .ok_or_else(|| {
-            LocusError::InvalidManifest(format!(
-                "missing {ASSERTION_RAW_LOCATION} assertion reference in parent"
-            ))
-        })?;
+    let raw_uris = collect_raw_location_uris_in_chain(&reader);
+    if raw_uris.is_empty() {
+        return Err(LocusError::InvalidManifest(format!(
+            "missing {ASSERTION_RAW_LOCATION} assertion reference in parent"
+        )));
+    }
 
     let mut update_builder = Builder::from_shared_context(context);
     update_builder.set_intent(BuilderIntent::Update);
-    update_builder.definition.redactions = Some(vec![raw_uri.clone()]);
+    update_builder.definition.redactions = Some(raw_uris.clone());
 
-    let redacted_action = Action::new(c2pa_action::REDACTED)
-        .set_reason(C2paReason::PiiPresent)
-        .set_parameter("redacted", &raw_uri)
-        .map_err(|e| LocusError::C2paError(format!("set redaction parameter failed: {e}")))?;
-    update_builder
-        .add_action(redacted_action)
-        .map_err(|e| LocusError::C2paError(format!("add redacted action failed: {e}")))?;
+    for raw_uri in &raw_uris {
+        let redacted_action = Action::new(c2pa_action::REDACTED)
+            .set_reason(C2paReason::PiiPresent)
+            .set_parameter("redacted", raw_uri)
+            .map_err(|e| LocusError::C2paError(format!("set redaction parameter failed: {e}")))?;
+        update_builder
+            .add_action(redacted_action)
+            .map_err(|e| LocusError::C2paError(format!("add redacted action failed: {e}")))?;
+    }
 
     update_builder
         .add_assertion(ASSERTION_ZK_GEO_RADIUS, geo_proof)
@@ -167,13 +294,13 @@ pub fn redact_location_update(
         .map_err(|e| LocusError::C2paError(format!("save update manifest failed: {e}")))?;
 
     let out_bytes = dst.into_inner();
-    assert_no_witness_leak(&out_bytes, &raw_location.forbidden_leaks())?;
+    assert_redacted_output_clean(context, &out_bytes, raw_location)?;
     Ok(out_bytes)
 }
 
 /// Creates a derived C2PA v2 Edit Manifest linking a cropped/blurred JPEG back
-/// to its signed parent via `parentOf`, redacting raw location, and embedding
-/// `org.locus.zk.pixel_edit` (plus optional `org.locus.zk.geo_radius`).
+/// to its signed parent via `parentOf`, redacting ALL raw location references,
+/// and embedding `org.locus.zk.pixel_edit` (plus optional `org.locus.zk.geo_radius`).
 pub fn create_edited_manifest(
     context: &Arc<Context>,
     signed_parent_jpeg: &[u8],
@@ -182,6 +309,17 @@ pub fn create_edited_manifest(
     pixel_edit_proof: &PixelEditAssertion,
     geo_proof: Option<&GeoRadiusAssertion>,
 ) -> Result<Vec<u8>, LocusError> {
+    let mut read_cursor = Cursor::new(signed_parent_jpeg);
+    let reader = Reader::from_shared_context(context)
+        .with_stream("image/jpeg", &mut read_cursor)
+        .map_err(|e| LocusError::InvalidManifest(format!("parent read failed: {e}")))?;
+    let raw_uris = collect_raw_location_uris_in_chain(&reader);
+    if raw_uris.is_empty() {
+        return Err(LocusError::InvalidManifest(format!(
+            "missing {ASSERTION_RAW_LOCATION} assertion reference in parent for edit redaction"
+        )));
+    }
+
     let mut edit_builder = Builder::from_shared_context(context);
     edit_builder.set_intent(BuilderIntent::Edit);
 
@@ -199,20 +337,7 @@ pub fn create_edited_manifest(
         )
         .map_err(|e| LocusError::C2paError(format!("add parent ingredient failed: {e}")))?;
 
-    // Redact raw location assertion carried inside the embedded parent manifest.
-    let mut read_cursor = Cursor::new(signed_parent_jpeg);
-    let reader = Reader::from_shared_context(context)
-        .with_stream("image/jpeg", &mut read_cursor)
-        .map_err(|e| LocusError::InvalidManifest(format!("parent read failed: {e}")))?;
-    if let Some(active) = reader.active_manifest() {
-        if let Some(raw_uri) = active
-            .assertion_references()
-            .find(|r| r.url().contains(ASSERTION_RAW_LOCATION))
-            .map(|r| r.url())
-        {
-            edit_builder.definition.redactions = Some(vec![raw_uri]);
-        }
-    }
+    edit_builder.definition.redactions = Some(raw_uris);
 
     let edited_action = Action::new(c2pa_action::EDITED)
         .set_parameter("ingredientIds", vec!["parent_capture"])
@@ -238,7 +363,7 @@ pub fn create_edited_manifest(
         .map_err(|e| LocusError::C2paError(format!("save edited manifest failed: {e}")))?;
 
     let out_bytes = dst.into_inner();
-    assert_no_witness_leak(&out_bytes, &raw_location.forbidden_leaks())?;
+    assert_redacted_output_clean(context, &out_bytes, raw_location)?;
     Ok(out_bytes)
 }
 
@@ -264,60 +389,265 @@ pub fn create_unredacted_leak_fixture(
     Ok(dst.into_inner())
 }
 
-fn find_commitments_in_chain(reader: &Reader) -> Option<CaptureCommitments> {
-    let active = reader.active_manifest()?;
-    if let Ok(c) = active.find_assertion::<CaptureCommitments>(ASSERTION_CAPTURE_COMMITMENTS) {
-        return Some(c);
-    }
-    // Traverse parent ingredient manifests from the validated manifest store.
-    for ing in active.ingredients() {
-        if let Some(label) = ing.active_manifest() {
-            if let Some(parent) = reader.get_manifest(label) {
-                if let Ok(c) =
-                    parent.find_assertion::<CaptureCommitments>(ASSERTION_CAPTURE_COMMITMENTS)
-                {
-                    return Some(c);
+struct LineageInfo {
+    commitments: CaptureCommitments,
+    manifest_labels: Vec<String>,
+    is_pixel_edit_manifest: bool,
+}
+
+fn has_parent_of_ingredients(manifest: &Manifest) -> Vec<String> {
+    manifest
+        .ingredients()
+        .iter()
+        .filter(|ing| *ing.relationship() == Relationship::ParentOf)
+        .filter_map(|ing| ing.active_manifest().map(str::to_string))
+        .collect()
+}
+
+fn manifest_has_data_hash_assertion(manifest: &Manifest) -> bool {
+    manifest.assertion_references().any(|r| {
+        let url = r.url();
+        let tail = url.rsplit('/').next().unwrap_or(&url);
+        tail.starts_with("c2pa.hash.data") || tail.starts_with("c2pa.hash.bmff")
+    })
+}
+
+fn manifest_has_pixel_edit_action(manifest: &Manifest) -> bool {
+    for label in ["c2pa.actions.v2", "c2pa.actions"] {
+        if let Ok(val) = manifest.find_assertion::<serde_json::Value>(label) {
+            if let Some(actions) = val.get("actions").and_then(|v| v.as_array()) {
+                for action in actions {
+                    if let Some(name) = action.get("action").and_then(|v| v.as_str()) {
+                        if matches!(
+                            name,
+                            "c2pa.edited"
+                                | "c2pa.cropped"
+                                | "c2pa.filtered"
+                                | "c2pa.drawing"
+                                | "c2pa.color_adjustments"
+                                | "c2pa.orientation"
+                                | "c2pa.resized"
+                                | "c2pa.transcoded"
+                        ) {
+                            return true;
+                        }
+                    }
                 }
             }
-        }
-    }
-    // Fallback to checking older manifests inside the same validated store
-    // (Update Manifests reference prior claims inside the chain).
-    for manifest in reader.iter_manifests() {
-        if let Ok(c) = manifest.find_assertion::<CaptureCommitments>(ASSERTION_CAPTURE_COMMITMENTS)
-        {
-            return Some(c);
-        }
-    }
-    None
-}
-
-fn manifest_has_raw_location(manifest: &Manifest) -> bool {
-    manifest
-        .find_assertion::<RawLocationAssertion>(ASSERTION_RAW_LOCATION)
-        .is_ok()
-}
-
-fn store_has_unredacted_raw_location(reader: &Reader) -> bool {
-    for manifest in reader.iter_manifests() {
-        if manifest_has_raw_location(manifest) {
-            return true;
         }
     }
     false
 }
 
-/// Strictly fail-closed verifier checking C2PA v2 trust, CRL status,
-/// soft-redaction completeness, parent-claim hash binding, and ZK proofs.
-pub fn verify_asset(
+fn manifest_is_pixel_edit(manifest: &Manifest) -> bool {
+    let parent_refs = manifest
+        .ingredients()
+        .iter()
+        .any(|ing| *ing.relationship() == Relationship::ParentOf);
+    if !parent_refs {
+        return false;
+    }
+    // Update Manifests are metadata-only redactions (no c2pa.hash.data and no pixel-edit action).
+    manifest_has_data_hash_assertion(manifest) || manifest_has_pixel_edit_action(manifest)
+}
+
+fn find_commitments_in_chain(reader: &Reader) -> Result<LineageInfo, LocusError> {
+    let active = reader
+        .active_manifest()
+        .ok_or_else(|| LocusError::InvalidManifest("missing active manifest".to_string()))?;
+
+    let active_label = active.label().map(str::to_string).unwrap_or_default();
+    let parent_labels = has_parent_of_ingredients(active);
+    let manifest_count = reader.iter_manifests().count();
+    let is_child = !parent_labels.is_empty() || manifest_count > 1;
+    let is_pixel_edit_manifest = manifest_is_pixel_edit(active);
+
+    if !is_child {
+        let comm = load_unique_assertion::<CaptureCommitments>(active, ASSERTION_CAPTURE_COMMITMENTS)?
+            .ok_or_else(|| {
+                LocusError::InvalidManifest(
+                    "missing org.locus.capture_commitments in root capture claim".to_string(),
+                )
+            })?;
+        return Ok(LineageInfo {
+            commitments: comm,
+            manifest_labels: vec![active_label],
+            is_pixel_edit_manifest: false,
+        });
+    }
+
+    // Active manifest is an Update or Edit manifest: forbid commitment shadowing.
+    if !matching_assertion_urls(active, ASSERTION_CAPTURE_COMMITMENTS).is_empty() {
+        return Err(LocusError::InvalidManifest(
+            "active Update/Edit manifest shadows org.locus.capture_commitments".to_string(),
+        ));
+    }
+
+    // Strictly traverse validated parentOf lineage to collect ancestor commitments.
+    let mut visited = HashSet::new();
+    if !active_label.is_empty() {
+        visited.insert(active_label.clone());
+    }
+    let mut manifest_labels = vec![active_label];
+    let mut queue = parent_labels;
+    let mut found: Vec<(String, CaptureCommitments)> = Vec::new();
+
+    if queue.is_empty() {
+        return Err(LocusError::InvalidManifest(
+            "Update/Edit manifest is missing validated parentOf ingredient reference".to_string(),
+        ));
+    }
+
+    while let Some(label) = queue.pop() {
+        if !visited.insert(label.clone()) {
+            return Err(LocusError::InvalidManifest(format!(
+                "cycle detected in parentOf manifest lineage at {label}"
+            )));
+        }
+        let parent = reader.get_manifest(&label).ok_or_else(|| {
+            LocusError::InvalidManifest(format!(
+                "missing validated parent manifest '{label}' in manifest store"
+            ))
+        })?;
+        manifest_labels.push(label.clone());
+
+        if let Some(c) =
+            load_unique_assertion::<CaptureCommitments>(parent, ASSERTION_CAPTURE_COMMITMENTS)?
+        {
+            found.push((label.clone(), c));
+        }
+        for next_parent in has_parent_of_ingredients(parent) {
+            queue.push(next_parent);
+        }
+    }
+
+    if found.is_empty() {
+        return Err(LocusError::InvalidManifest(
+            "missing org.locus.capture_commitments in validated parent lineage".to_string(),
+        ));
+    }
+    if found.len() > 1 {
+        return Err(LocusError::InvalidManifest(format!(
+            "duplicate or conflicting org.locus.capture_commitments found in parent lineage ({})",
+            found.len()
+        )));
+    }
+
+    Ok(LineageInfo {
+        commitments: found.remove(0).1,
+        manifest_labels,
+        is_pixel_edit_manifest,
+    })
+}
+
+fn extract_leaf_serial_from_manifest(manifest: &Manifest) -> Result<String, LocusError> {
+    let sig_info = manifest.signature_info().ok_or_else(|| {
+        LocusError::UntrustedCertificate("missing COSE signature_info on manifest".to_string())
+    })?;
+    let pem_bytes = sig_info.cert_chain().as_bytes();
+    let pem = Pem::iter_from_buffer(pem_bytes)
+        .next()
+        .ok_or_else(|| {
+            LocusError::UntrustedCertificate("empty COSE x5chain certificate chain".to_string())
+        })?
+        .map_err(|e| {
+            LocusError::UntrustedCertificate(format!("invalid PEM in COSE x5chain: {e}"))
+        })?;
+    let (_, cert) = X509Certificate::from_der(&pem.contents).map_err(|e| {
+        LocusError::UntrustedCertificate(format!("invalid X.509 leaf certificate in x5chain: {e}"))
+    })?;
+    let serial = normalize_cert_serial_hex(&hex::encode(cert.raw_serial()));
+    if serial.is_empty() {
+        return Err(LocusError::UntrustedCertificate(
+            "signing certificate has empty serial number".to_string(),
+        ));
+    }
+    Ok(serial)
+}
+
+fn evaluate_tsa_status(
+    reader: &Reader,
+    active: &Manifest,
+    claimed_tsa_status: TsaStatus,
+) -> (TsaStatus, Option<String>) {
+    let mut ts_failure: Option<String> = None;
+    let mut ts_trusted = false;
+    let mut ts_validated = false;
+
+    if let Some(vr) = reader.validation_results() {
+        let active_vr = vr.active_manifest();
+        if let Some(m) = active_vr {
+            for f in m.failure() {
+                if f.code().starts_with("timeStamp.") {
+                    ts_failure = Some(format!(
+                        "RFC 3161 timestamp validation failed ({}): {}",
+                        f.code(),
+                        f.explanation().unwrap_or("untrusted or invalid timestamp")
+                    ));
+                    break;
+                }
+            }
+            for s in m.success() {
+                if s.code() == "timeStamp.trusted" {
+                    ts_trusted = true;
+                }
+                if s.code() == "timeStamp.validated" {
+                    ts_validated = true;
+                }
+            }
+        }
+    }
+
+    if let Some(msg) = ts_failure {
+        return (TsaStatus::Failed, Some(msg));
+    }
+
+    let sig_time = active.signature_info().and_then(|s| s.time.clone());
+    if sig_time.is_some() && ts_validated && ts_trusted {
+        return (TsaStatus::Verified, None);
+    }
+
+    if sig_time.is_some() {
+        return (
+            TsaStatus::Failed,
+            Some("RFC 3161 timestamp present but not cryptographically trusted".to_string()),
+        );
+    }
+
+    // No RFC 3161 timestamp present on the active manifest.
+    match claimed_tsa_status {
+        TsaStatus::PendingOffline => (TsaStatus::PendingOffline, None),
+        TsaStatus::Verified => (
+            TsaStatus::Failed,
+            Some(
+                "forged TSA status: commitments claim Verified without a validated RFC 3161 sigTst token"
+                    .to_string(),
+            ),
+        ),
+        TsaStatus::Failed => (
+            TsaStatus::Failed,
+            Some("TSA status is Failed and no valid RFC 3161 timestamp is present".to_string()),
+        ),
+    }
+}
+
+/// Strictly fail-closed verifier checking C2PA v2 trust, CRL status across the
+/// validated signing chain, real RFC 3161 timestamp trust, soft-redaction
+/// completeness, parent-claim hash binding, and ZK proofs.
+pub fn verify_asset_with_tsa_anchor(
     image_bytes: &[u8],
     trust_anchor_pem: &str,
+    tsa_trust_anchor_pem: Option<&str>,
     crl: &CrlSnapshot,
     zk_verifier: &dyn ZkProofVerifier,
 ) -> VerificationReport {
     let mut report = VerificationReport::default();
 
-    let context = match build_context(trust_anchor_pem, None) {
+    let context = match build_context_with_signer::<CallbackSigner>(
+        trust_anchor_pem,
+        tsa_trust_anchor_pem,
+        None,
+    ) {
         Ok(c) => c,
         Err(e) => {
             report.failures.push(e.to_string());
@@ -351,33 +681,86 @@ pub fn verify_asset(
         return report;
     };
 
-    let Some(commitments) = find_commitments_in_chain(&reader) else {
-        report
-            .failures
-            .push("missing org.locus.capture_commitments in validated parent claim".to_string());
-        return report;
+    let lineage = match find_commitments_in_chain(&reader) {
+        Ok(l) => l,
+        Err(e) => {
+            report.failures.push(e.to_string());
+            return report;
+        }
     };
+    let commitments = lineage.commitments;
 
-    report.tsa_status = commitments.tsa_status;
     report.parent_location_hash_hex = Some(commitments.location_commitment_sha256.clone());
     report.parent_tile_merkle_root = Some(commitments.tile_merkle_root.clone());
-    report.cert_serial_hex = Some(commitments.cert_serial_hex.clone());
 
-    if crl.is_revoked(&commitments.cert_serial_hex) {
-        report.cert_revoked = true;
-        report.failures.push(format!(
-            "signing certificate {} is revoked",
-            commitments.cert_serial_hex
-        ));
+    // Extract actual validated leaf certificate serials from COSE x5chain across lineage.
+    let mut active_serial: Option<String> = None;
+    for (idx, label) in lineage.manifest_labels.iter().enumerate() {
+        let Some(manifest) = (if idx == 0 {
+            Some(active)
+        } else {
+            reader.get_manifest(label)
+        }) else {
+            report
+                .failures
+                .push(format!("missing manifest '{label}' during CRL check"));
+            return report;
+        };
+        let serial = match extract_leaf_serial_from_manifest(manifest) {
+            Ok(s) => s,
+            Err(e) => {
+                report.failures.push(e.to_string());
+                return report;
+            }
+        };
+        if idx == 0 {
+            active_serial = Some(serial.clone());
+            report.cert_serial_hex = Some(serial.clone());
+        }
+        if crl.is_revoked(&serial) {
+            report.cert_revoked = true;
+            report.failures.push(format!(
+                "signing certificate {serial} on manifest '{label}' is revoked"
+            ));
+            return report;
+        }
+    }
+    if active_serial.is_none() {
+        report
+            .failures
+            .push("failed to extract active signing certificate serial".to_string());
         return report;
     }
 
-    let geo_opt = active
-        .find_assertion::<GeoRadiusAssertion>(ASSERTION_ZK_GEO_RADIUS)
-        .ok();
-    let pixel_edit_opt = active
-        .find_assertion::<PixelEditAssertion>(ASSERTION_ZK_PIXEL_EDIT)
-        .ok();
+    // Fail-closed assertion parsing (detect by assertion URL/label, never .ok()).
+    let geo_opt = match load_unique_assertion::<GeoRadiusAssertion>(active, ASSERTION_ZK_GEO_RADIUS)
+    {
+        Ok(g) => g,
+        Err(e) => {
+            report.geo_proof_valid = Some(false);
+            report.failures.push(e.to_string());
+            return report;
+        }
+    };
+    let pixel_edit_opt =
+        match load_unique_assertion::<PixelEditAssertion>(active, ASSERTION_ZK_PIXEL_EDIT) {
+            Ok(p) => p,
+            Err(e) => {
+                report.pixel_edit_proof_valid = Some(false);
+                report.failures.push(e.to_string());
+                return report;
+            }
+        };
+
+    // Require a valid pixel_edit proof on any pixel-modifying parentOf Edit manifest.
+    if lineage.is_pixel_edit_manifest && pixel_edit_opt.is_none() {
+        report.pixel_edit_proof_valid = Some(false);
+        report.failures.push(
+            "parentOf Edit manifest is missing required org.locus.zk.pixel_edit proof".to_string(),
+        );
+        return report;
+    }
+
     let has_raw_anywhere = store_has_unredacted_raw_location(&reader);
 
     if let Some(geo) = geo_opt {
@@ -427,18 +810,27 @@ pub fn verify_asset(
     }
 
     if let Some(edit) = pixel_edit_opt {
-        if edit.orig_root != commitments.tile_merkle_root {
-            report.pixel_edit_proof_valid = Some(false);
-            report.failures.push(format!(
-                "ZK pixel_edit orig_root mismatch: proof={} parent={}",
-                edit.orig_root, commitments.tile_merkle_root
-            ));
-            return report;
+        match bn254_fr_eq(&edit.orig_root, &commitments.tile_merkle_root) {
+            Ok(true) => {}
+            Ok(false) => {
+                report.pixel_edit_proof_valid = Some(false);
+                report.failures.push(format!(
+                    "ZK pixel_edit orig_root mismatch: proof={} parent={}",
+                    edit.orig_root, commitments.tile_merkle_root
+                ));
+                return report;
+            }
+            Err(e) => {
+                report.pixel_edit_proof_valid = Some(false);
+                report.failures.push(e.to_string());
+                return report;
+            }
         }
 
         match zk_verifier.compute_image_tile_root(image_bytes, &edit.blur_mask, edit.crop_box) {
-            Ok(computed_edit_root) => {
-                if computed_edit_root != edit.edit_root {
+            Ok(computed_edit_root) => match bn254_fr_eq(&computed_edit_root, &edit.edit_root) {
+                Ok(true) => {}
+                Ok(false) => {
                     report.pixel_edit_proof_valid = Some(false);
                     report.failures.push(format!(
                         "output image tile Merkle root mismatch: computed={computed_edit_root} proof={}",
@@ -446,7 +838,12 @@ pub fn verify_asset(
                     ));
                     return report;
                 }
-            }
+                Err(e) => {
+                    report.pixel_edit_proof_valid = Some(false);
+                    report.failures.push(e.to_string());
+                    return report;
+                }
+            },
             Err(e) => {
                 report.pixel_edit_proof_valid = Some(false);
                 report.failures.push(e.to_string());
@@ -464,16 +861,29 @@ pub fn verify_asset(
         }
     }
 
+    let (tsa_status, tsa_err) = evaluate_tsa_status(&reader, active, commitments.tsa_status);
+    report.tsa_status = tsa_status;
+    if let Some(msg) = tsa_err {
+        report.failures.push(msg);
+    }
+
     report.verdict = match report.tsa_status {
         TsaStatus::Verified => Verdict::Verified,
         TsaStatus::PendingOffline => Verdict::Caution,
-        TsaStatus::Failed => {
-            report.failures.push("TSA status is Failed".to_string());
-            Verdict::Failed
-        }
+        TsaStatus::Failed => Verdict::Failed,
     };
 
     report
+}
+
+/// Strictly fail-closed verifier using `trust_anchor_pem` for both manifest and TSA trust.
+pub fn verify_asset(
+    image_bytes: &[u8],
+    trust_anchor_pem: &str,
+    crl: &CrlSnapshot,
+    zk_verifier: &dyn ZkProofVerifier,
+) -> VerificationReport {
+    verify_asset_with_tsa_anchor(image_bytes, trust_anchor_pem, None, crl, zk_verifier)
 }
 
 /// Verifies a stripped image paired with a detached `.locus.proof` sidecar bundle.
@@ -495,7 +905,7 @@ pub fn verify_with_sidecar(
     report.parent_location_hash_hex =
         Some(sidecar.commitments.location_commitment_sha256.clone());
     report.parent_tile_merkle_root = Some(sidecar.commitments.tile_merkle_root.clone());
-    report.cert_serial_hex = Some(sidecar.commitments.cert_serial_hex.clone());
+    report.cert_serial_hex = Some(normalize_cert_serial_hex(&sidecar.commitments.cert_serial_hex));
 
     if crl.is_revoked(&sidecar.commitments.cert_serial_hex) {
         report.cert_revoked = true;
@@ -529,12 +939,43 @@ pub fn verify_with_sidecar(
     }
 
     if let Some(edit) = &sidecar.pixel_edit_proof {
-        if edit.orig_root != sidecar.commitments.tile_merkle_root {
-            report.pixel_edit_proof_valid = Some(false);
-            report
-                .failures
-                .push("sidecar pixel_edit orig_root mismatch".to_string());
-            return report;
+        match bn254_fr_eq(&edit.orig_root, &sidecar.commitments.tile_merkle_root) {
+            Ok(true) => {}
+            Ok(false) => {
+                report.pixel_edit_proof_valid = Some(false);
+                report
+                    .failures
+                    .push("sidecar pixel_edit orig_root mismatch".to_string());
+                return report;
+            }
+            Err(e) => {
+                report.pixel_edit_proof_valid = Some(false);
+                report.failures.push(e.to_string());
+                return report;
+            }
+        }
+        match zk_verifier.compute_image_tile_root(image_bytes, &edit.blur_mask, edit.crop_box) {
+            Ok(computed_edit_root) => match bn254_fr_eq(&computed_edit_root, &edit.edit_root) {
+                Ok(true) => {}
+                Ok(false) => {
+                    report.pixel_edit_proof_valid = Some(false);
+                    report.failures.push(format!(
+                        "sidecar image tile Merkle root mismatch: computed={computed_edit_root} proof={}",
+                        edit.edit_root
+                    ));
+                    return report;
+                }
+                Err(e) => {
+                    report.pixel_edit_proof_valid = Some(false);
+                    report.failures.push(e.to_string());
+                    return report;
+                }
+            },
+            Err(e) => {
+                report.pixel_edit_proof_valid = Some(false);
+                report.failures.push(e.to_string());
+                return report;
+            }
         }
         if let Err(e) = zk_verifier.verify_pixel_edit(edit) {
             report.pixel_edit_proof_valid = Some(false);
@@ -544,8 +985,15 @@ pub fn verify_with_sidecar(
         report.pixel_edit_proof_valid = Some(true);
     }
 
-    // Without embedded C2PA signature, sidecar-only verification caps at Caution
-    // unless caller also validates the embedded manifest.
+    if sidecar.commitments.tsa_status == TsaStatus::Failed {
+        report
+            .failures
+            .push("sidecar TSA status is Failed".to_string());
+        report.verdict = Verdict::Failed;
+        return report;
+    }
+
+    // Without embedded C2PA signature, sidecar-only verification caps at Caution.
     report.verdict = Verdict::Caution;
     report
 }

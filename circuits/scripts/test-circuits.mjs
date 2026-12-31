@@ -139,7 +139,23 @@ async function runTests() {
     }),
     'Expected timestamp after t_max to fail',
   );
-  console.log('  geo_radius witness tests passed (2 positive, 4 negative).');
+  const coordOverMax = 20_000_001;
+  await assert.rejects(
+    () => geoNoir.execute({
+      ...geoInsideInput,
+      bx: String(coordOverMax),
+      expected_hash: sha256Bytes(encodeGeoRaw(coordOverMax, by, bz, t, salt)),
+    }),
+    'Expected bx > MAX_BIASED_COORD to fail',
+  );
+  await assert.rejects(
+    () => geoNoir.execute({
+      ...geoInsideInput,
+      radius_m: '20000001',
+    }),
+    'Expected radius_m > MAX_RADIUS_M to fail',
+  );
+  console.log('  geo_radius witness tests passed (2 positive, 6 negative).');
 
   console.log('[3/4] Testing pixel_edit witness constraints (positive + negative)...');
   const pe = await computePixelEditVectors();
@@ -174,32 +190,73 @@ async function runTests() {
     () => pixelNoir.execute({ ...pixelInput, blur_mask: badMask }),
     'Expected mismatched blur_mask to fail',
   );
-  console.log('  pixel_edit witness tests passed (1 positive, 3 negative).');
+  const outsideCropMask = [...blurMask];
+  outsideCropMask[2] = true;
+  await assert.rejects(
+    () => pixelNoir.execute({ ...pixelInput, blur_mask: outsideCropMask }),
+    'Expected blur_mask outside crop to fail',
+  );
+  await assert.rejects(
+    () => pixelNoir.execute({ ...pixelInput, crop_x1: 2, crop_x2: 2 }),
+    'Expected empty crop bounds to fail',
+  );
+  await assert.rejects(
+    () => pixelNoir.execute({ ...pixelInput, crop_x2: 5 }),
+    'Expected crop_x2 > 4 to fail',
+  );
+  const badRgb = pe.avg_rgb.map((rgb, i) => (i === 0 ? [256, 0, 0] : rgb));
+  await assert.rejects(
+    () => pixelNoir.execute({ ...pixelInput, orig_avg_rgb: badRgb }),
+    'Expected RGB > 255 to fail',
+  );
+  console.log('  pixel_edit witness tests passed (1 positive, 7 negative).');
 
   console.log('[4/4] Generating and verifying real UltraHonk proofs via bb.js...');
   const api = await createBbApi();
   try {
     const geoProof = await generateProof(geoProgram, geoInsideInput, api);
-    assert.equal(await verifyProofArtifact(geoProof, api), true, 'geo_radius proof must verify');
+    assert.equal(await verifyProofArtifact('geo_radius', geoProof, api), true, 'geo_radius proof must verify');
     const tamperedGeoBytes = Buffer.from(geoProof.proof_hex, 'hex');
     tamperedGeoBytes[0] ^= 0xff;
     assert.equal(
-      await verifyProofArtifact({ ...geoProof, proof_hex: tamperedGeoBytes.toString('hex') }, api),
+      await verifyProofArtifact('geo_radius', { ...geoProof, proof_hex: tamperedGeoBytes.toString('hex') }, api),
       false,
       'tampered geo_radius proof must fail verification',
     );
-    console.log(`  geo_radius UltraHonk proof verified (${tamperedGeoBytes.length} bytes); tampered proof rejected.`);
+    const tamperedGeoVk = Buffer.from(geoProof.vk_hex, 'hex');
+    tamperedGeoVk[0] ^= 0x01;
+    assert.equal(
+      await verifyProofArtifact('geo_radius', { ...geoProof, vk_hex: tamperedGeoVk.toString('hex') }, api),
+      false,
+      'tampered geo_radius VK must fail pinned VK check',
+    );
+    assert.equal(
+      await verifyProofArtifact('unknown_circuit', geoProof, api),
+      false,
+      'unknown circuit name must fail pinned VK check',
+    );
+    console.log(`  geo_radius UltraHonk proof verified (${tamperedGeoBytes.length} bytes); tampered proof and VK rejected.`);
 
     const pixelProof = await generateProof(pixelProgram, pixelInput, api);
-    assert.equal(await verifyProofArtifact(pixelProof, api), true, 'pixel_edit proof must verify');
+    assert.equal(await verifyProofArtifact('pixel_edit', pixelProof, api), true, 'pixel_edit proof must verify');
     const tamperedPixelBytes = Buffer.from(pixelProof.proof_hex, 'hex');
     tamperedPixelBytes[0] ^= 0xff;
     assert.equal(
-      await verifyProofArtifact({ ...pixelProof, proof_hex: tamperedPixelBytes.toString('hex') }, api),
+      await verifyProofArtifact('pixel_edit', { ...pixelProof, proof_hex: tamperedPixelBytes.toString('hex') }, api),
       false,
       'tampered pixel_edit proof must fail verification',
     );
-    console.log(`  pixel_edit UltraHonk proof verified (${tamperedPixelBytes.length} bytes); tampered proof rejected.`);
+    assert.equal(
+      await verifyProofArtifact('geo_radius', { ...geoProof, vk_hex: pixelProof.vk_hex }, api),
+      false,
+      'swapped VK (pixel_edit VK on geo_radius) must fail pinned VK check',
+    );
+    assert.equal(
+      await verifyProofArtifact('pixel_edit', { ...pixelProof, vk_hex: geoProof.vk_hex }, api),
+      false,
+      'swapped VK (geo_radius VK on pixel_edit) must fail pinned VK check',
+    );
+    console.log(`  pixel_edit UltraHonk proof verified (${tamperedPixelBytes.length} bytes); tampered proof and swapped VK rejected.`);
   } finally {
     await api.destroy();
   }

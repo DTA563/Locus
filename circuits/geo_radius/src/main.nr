@@ -272,3 +272,123 @@ fn test_timestamp_after_window_fails() {
         1_798_675_000,
     );
 }
+
+#[test(should_fail)]
+fn test_bx_above_max_fails() {
+    let bx = MAX_BIASED_COORD + 1;
+    let by = 10_830_000;
+    let bz = 11_000_000;
+    let t = 1_798_671_600;
+    let salt: [u8; 32] = [7; 32];
+    let expected = sha256_64(encode_a_raw(bx, by, bz, t, salt));
+    main(
+        bx,
+        by,
+        bz,
+        t,
+        salt,
+        expected,
+        16_350_000,
+        10_830_000,
+        11_000_000,
+        5_000_000,
+        1_798_670_000,
+        1_798_675_000,
+    );
+}
+
+#[test(should_fail)]
+fn test_by_above_max_fails() {
+    let bx = 16_350_000;
+    let by = MAX_BIASED_COORD + 1;
+    let bz = 11_000_000;
+    let t = 1_798_671_600;
+    let salt: [u8; 32] = [7; 32];
+    let expected = sha256_64(encode_a_raw(bx, by, bz, t, salt));
+    main(
+        bx,
+        by,
+        bz,
+        t,
+        salt,
+        expected,
+        16_350_000,
+        10_830_000,
+        11_000_000,
+        15_000_000,
+        1_798_670_000,
+        1_798_675_000,
+    );
+}
+
+#[test(should_fail)]
+fn test_bz_above_max_fails() {
+    let bx = 16_350_000;
+    let by = 10_830_000;
+    let bz = MAX_BIASED_COORD + 1;
+    let t = 1_798_671_600;
+    let salt: [u8; 32] = [7; 32];
+    let expected = sha256_64(encode_a_raw(bx, by, bz, t, salt));
+    main(
+        bx,
+        by,
+        bz,
+        t,
+        salt,
+        expected,
+        16_350_000,
+        10_830_000,
+        11_000_000,
+        15_000_000,
+        1_798_670_000,
+        1_798_675_000,
+    );
+}
+
+#[test(should_fail)]
+fn test_bx0_above_max_fails() {
+    let bx = 16_350_000;
+    let by = 10_830_000;
+    let bz = 11_000_000;
+    let t = 1_798_671_600;
+    let salt: [u8; 32] = [7; 32];
+    let expected = sha256_64(encode_a_raw(bx, by, bz, t, salt));
+    main(
+        bx,
+        by,
+        bz,
+        t,
+        salt,
+        expected,
+        MAX_BIASED_COORD + 1,
+        10_830_000,
+        11_000_000,
+        5_000_000,
+        1_798_670_000,
+        1_798_675_000,
+    );
+}
+
+#[test(should_fail)]
+fn test_radius_above_max_fails() {
+    let bx = 16_350_000;
+    let by = 10_830_000;
+    let bz = 11_000_000;
+    let t = 1_798_671_600;
+    let salt: [u8; 32] = [7; 32];
+    let expected = sha256_64(encode_a_raw(bx, by, bz, t, salt));
+    main(
+        bx,
+        by,
+        bz,
+        t,
+        salt,
+        expected,
+        16_350_000,
+        10_830_000,
+        11_000_000,
+        MAX_RADIUS_M + 1,
+        1_798_670_000,
+        1_798_675_000,
+    );
+}

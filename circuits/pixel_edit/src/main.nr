@@ -184,3 +184,43 @@ fn test_wrong_blur_avg_rgb_fails() {
 
     main(leaves, digests, avg_rgb, orig_root, edit_root, 1, 1, 3, 3, blur_mask);
 }
+
+#[test(should_fail)]
+fn test_blur_mask_outside_crop_fails() {
+    let (leaves, digests, avg_rgb, orig_root) = build_fixture();
+    // Crop [1..3, 1..3] produces a 2x2 output grid; slot 2 (ox=2, oy=0) is outside crop.
+    let mut blur_mask: [bool; 16] = [false; 16];
+    blur_mask[2] = true;
+
+    let mut edit_leaves: [Field; 16] = [0; 16];
+    edit_leaves[0] = leaves[5];
+    edit_leaves[1] = leaves[6];
+    edit_leaves[4] = leaves[9];
+    edit_leaves[5] = leaves[10];
+    let edit_root = merkle_root_16(edit_leaves);
+
+    main(leaves, digests, avg_rgb, orig_root, edit_root, 1, 1, 3, 3, blur_mask);
+}
+
+#[test(should_fail)]
+fn test_invalid_crop_empty_bounds_fails() {
+    let (leaves, digests, avg_rgb, orig_root) = build_fixture();
+    let blur_mask: [bool; 16] = [false; 16];
+    let edit_root = merkle_root_16([0; 16]);
+
+    main(leaves, digests, avg_rgb, orig_root, edit_root, 2, 1, 2, 3, blur_mask);
+}
+
+#[test(should_fail)]
+fn test_invalid_crop_out_of_bounds_fails() {
+    let (leaves, digests, avg_rgb, orig_root) = build_fixture();
+    let blur_mask: [bool; 16] = [false; 16];
+    let edit_root = merkle_root_16([0; 16]);
+
+    main(leaves, digests, avg_rgb, orig_root, edit_root, 1, 1, 5, 3, blur_mask);
+}
+
+#[test(should_fail)]
+fn test_rgb_channel_above_255_fails() {
+    let _ = pack_rgb([256, 0, 0]);
+}

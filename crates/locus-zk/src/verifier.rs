@@ -1,12 +1,17 @@
 //! Noir/Barretenberg UltraHonk prover and verifier bridge (`circuits/scripts/prove-verify.mjs`).
+//!
+//! All witness inputs and proof artifacts travel strictly over stdin/stdout pipes
+//! so zero private witness bytes are ever written to temporary files on disk.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use locus_core::{GeoRadiusAssertion, LocusError, PixelEditAssertion, ZkProofVerifier};
+use locus_core::{bn254_fr_eq, GeoRadiusAssertion, LocusError, PixelEditAssertion, ZkProofVerifier};
 use serde::{Deserialize, Serialize};
 
 use crate::tiles::compute_edited_tile_root;
+use crate::vk::verify_pinned_vk;
 
 /// Proof artifact emitted by `circuits/scripts/prove-verify.mjs prove`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,45 +30,45 @@ fn default_script_path() -> PathBuf {
         .join("prove-verify.mjs")
 }
 
-/// Runs `node circuits/scripts/prove-verify.mjs prove <circuit> <in> <out>`.
+/// Runs `node circuits/scripts/prove-verify.mjs prove <circuit>` over stdin/stdout.
 pub fn prove_circuit<T: Serialize>(circuit: &str, input: &T) -> Result<ProofArtifact, LocusError> {
     let script = default_script_path();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| LocusError::InvalidProof(e.to_string()))?
-        .as_nanos();
-    let tmp_dir = std::env::temp_dir().join(format!("locus-prove-{circuit}-{stamp}"));
-    std::fs::create_dir_all(&tmp_dir)
-        .map_err(|e| LocusError::InvalidProof(format!("temp dir failed: {e}")))?;
-
-    let in_path = tmp_dir.join("input.json");
-    let out_path = tmp_dir.join("proof.json");
-    let json = serde_json::to_string_pretty(input)
+    let json = serde_json::to_string(input)
         .map_err(|e| LocusError::InvalidInput(format!("serialize witness failed: {e}")))?;
-    std::fs::write(&in_path, json)
-        .map_err(|e| LocusError::InvalidProof(format!("write witness failed: {e}")))?;
 
-    let status = Command::new("node")
+    let mut child = Command::new("node")
         .arg(&script)
         .arg("prove")
         .arg(circuit)
-        .arg(&in_path)
-        .arg(&out_path)
-        .status()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| LocusError::InvalidProof(format!("failed to spawn node: {e}")))?;
 
-    if !status.success() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(json.as_bytes())
+            .map_err(|e| LocusError::InvalidProof(format!("failed to write witness to stdin: {e}")))?;
+    } else {
+        return Err(LocusError::InvalidProof(
+            "failed to open prover stdin pipe".to_string(),
+        ));
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| LocusError::InvalidProof(format!("failed waiting for prover: {e}")))?;
+
+    if !output.status.success() {
         return Err(LocusError::InvalidProof(format!(
-            "prover exited with status {status} for {circuit}"
+            "prover exited with status {} for {circuit}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
 
-    let raw = std::fs::read_to_string(&out_path)
-        .map_err(|e| LocusError::InvalidProof(format!("read proof failed: {e}")))?;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-
-    serde_json::from_str(&raw)
+    serde_json::from_slice(&output.stdout)
         .map_err(|e| LocusError::InvalidProof(format!("parse proof artifact failed: {e}")))
 }
 
@@ -89,24 +94,39 @@ impl NodeBbVerifier {
     }
 
     fn verify_artifact(&self, circuit: &str, artifact: &ProofArtifact) -> Result<(), LocusError> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| LocusError::InvalidProof(e.to_string()))?
-            .as_nanos();
-        let tmp_path = std::env::temp_dir().join(format!("locus-verify-{circuit}-{stamp}.json"));
-        let json = serde_json::to_string(artifact)
+        // Always enforce and substitute the pinned VK before spawning Barretenberg.
+        let pinned_vk = verify_pinned_vk(circuit, &artifact.vk_hex)?;
+        let pinned_artifact = ProofArtifact {
+            proof_hex: artifact.proof_hex.clone(),
+            public_inputs: artifact.public_inputs.clone(),
+            vk_hex: pinned_vk.to_string(),
+        };
+        let json = serde_json::to_string(&pinned_artifact)
             .map_err(|e| LocusError::InvalidProof(format!("serialize artifact failed: {e}")))?;
-        std::fs::write(&tmp_path, json)
-            .map_err(|e| LocusError::InvalidProof(format!("write artifact failed: {e}")))?;
 
-        let output = Command::new("node")
+        let mut child = Command::new("node")
             .arg(&self.script_path)
             .arg("verify")
             .arg(circuit)
-            .arg(&tmp_path)
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| LocusError::InvalidProof(format!("failed to spawn node: {e}")))?;
-        let _ = std::fs::remove_file(&tmp_path);
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(json.as_bytes()).map_err(|e| {
+                LocusError::InvalidProof(format!("failed to write proof to stdin: {e}"))
+            })?;
+        } else {
+            return Err(LocusError::InvalidProof(
+                "failed to open verifier stdin pipe".to_string(),
+            ));
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| LocusError::InvalidProof(format!("failed waiting for verifier: {e}")))?;
 
         if !output.status.success() {
             return Err(LocusError::InvalidProof(format!(
@@ -181,8 +201,8 @@ impl ZkProofVerifier for NodeBbVerifier {
                 assertion.public_inputs.len()
             )));
         }
-        if !assertion.public_inputs[0].eq_ignore_ascii_case(&assertion.orig_root)
-            || !assertion.public_inputs[1].eq_ignore_ascii_case(&assertion.edit_root)
+        if !bn254_fr_eq(&assertion.public_inputs[0], &assertion.orig_root)?
+            || !bn254_fr_eq(&assertion.public_inputs[1], &assertion.edit_root)?
         {
             return Err(LocusError::ProofHashMismatch(
                 "pixel_edit public root inputs do not match assertion".to_string(),

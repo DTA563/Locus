@@ -15,6 +15,24 @@ const __dirname = path.dirname(__filename);
 export const CIRCUITS_ROOT = path.resolve(__dirname, '..');
 export const TARGET_DIR = path.join(CIRCUITS_ROOT, 'target');
 export const CRS_DIR = path.join(TARGET_DIR, 'crs');
+export const PINNED_VKS_PATH = path.join(__dirname, 'pinned-vks.json');
+export const PINNED_VKS = JSON.parse(fs.readFileSync(PINNED_VKS_PATH, 'utf8'));
+
+function normalizeHex(hexStr) {
+  if (typeof hexStr !== 'string') return null;
+  const cleaned = hexStr.trim().toLowerCase().replace(/^0x/, '');
+  if (cleaned.length === 0 || cleaned.length % 2 !== 0 || !/^[0-9a-f]+$/.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+export function getPinnedVkHex(circuitName) {
+  if (!Object.prototype.hasOwnProperty.call(PINNED_VKS, circuitName)) {
+    return null;
+  }
+  return normalizeHex(PINNED_VKS[circuitName].vk_hex);
+}
 
 function normalizeVirtualPath(p) {
   let s = String(p).replaceAll('\\', '/');
@@ -165,14 +183,32 @@ export async function generateProof(program, inputs, api) {
   };
 }
 
-export async function verifyProofArtifact(artifact, api) {
+export async function verifyProofArtifact(circuitName, artifact, api) {
+  const pinnedVkHex = getPinnedVkHex(circuitName);
+  if (!pinnedVkHex) {
+    return false;
+  }
+  const suppliedVkHex = normalizeHex(artifact?.vk_hex);
+  if (!suppliedVkHex) {
+    return false;
+  }
+  const pinnedBuf = Buffer.from(pinnedVkHex, 'hex');
+  const suppliedBuf = Buffer.from(suppliedVkHex, 'hex');
+  if (pinnedBuf.length !== suppliedBuf.length || !crypto.timingSafeEqual(pinnedBuf, suppliedBuf)) {
+    return false;
+  }
+  const proofHex = normalizeHex(artifact?.proof_hex);
+  if (!proofHex || !Array.isArray(artifact?.public_inputs)) {
+    return false;
+  }
+
   const { UltraHonkVerifierBackend } = await import('@aztec/bb.js');
   const verifier = new UltraHonkVerifierBackend(api);
   try {
     return await verifier.verifyProof({
-      proof: new Uint8Array(Buffer.from(artifact.proof_hex, 'hex')),
+      proof: new Uint8Array(Buffer.from(proofHex, 'hex')),
       publicInputs: artifact.public_inputs,
-      verificationKey: new Uint8Array(Buffer.from(artifact.vk_hex, 'hex')),
+      verificationKey: new Uint8Array(pinnedBuf),
     });
   } catch {
     // Non-canonical field elements or malformed proofs must fail closed.
