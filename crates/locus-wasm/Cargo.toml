@@ -10,8 +10,6 @@ description = "WebAssembly bindings exposing local zero-telemetry Locus verifica
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ark-bn254 = "0.5"
-ark-ff = "0.5"
 c2pa = { version = "0.92", default-features = false, features = ["rust_native_crypto"] }
 hex = "0.4"
 locus-core = { path = "../locus-core" }

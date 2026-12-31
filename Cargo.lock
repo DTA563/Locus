@@ -2212,8 +2212,6 @@ dependencies = [
 name = "locus-wasm"
 version = "0.1.0"
 dependencies = [
- "ark-bn254",
- "ark-ff",
  "c2pa",
  "hex",
  "locus-core",
