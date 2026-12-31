@@ -15,7 +15,7 @@
 use std::io::Cursor;
 
 use ark_bn254::Fr;
-use ark_ff::PrimeField;
+use ark_ff::{BigInteger256, PrimeField};
 use c2pa::{validation_results::ValidationState, Manifest, Reader};
 use locus_core::{
     build_context, CaptureCommitments, CrlSnapshot, GeoRadiusAssertion, LocusError,
@@ -213,13 +213,59 @@ fn parse_crl(crl_json: &str) -> Result<CrlSnapshot, LocusError> {
         .map_err(|e| LocusError::InvalidInput(format!("invalid CRL JSON: {e}")))
 }
 
+/// Arbitrary-precision decimal string to lowercase hex conversion.
+/// Supports RFC 5280 certificate serials up to and beyond 20 bytes (160 bits).
 fn decimal_serial_to_hex(dec: &str) -> Option<String> {
     let trimmed = dec.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let val = trimmed.parse::<u128>().ok()?;
-    Some(format!("{val:x}"))
+    let mut digits: Vec<u8> = trimmed.bytes().map(|b| b - b'0').collect();
+    let mut bytes_le: Vec<u8> = Vec::new();
+    while !digits.is_empty() {
+        let mut rem: u16 = 0;
+        let mut next: Vec<u8> = Vec::with_capacity(digits.len());
+        for d in digits {
+            let cur = rem * 10 + u16::from(d);
+            let q = cur / 256;
+            rem = cur % 256;
+            if !next.is_empty() || q != 0 {
+                next.push(q as u8);
+            }
+        }
+        bytes_le.push(rem as u8);
+        digits = next;
+    }
+    if bytes_le.is_empty() {
+        return Some("0".to_string());
+    }
+    bytes_le.reverse();
+    let h = hex::encode(bytes_le);
+    let stripped = h.trim_start_matches('0');
+    if stripped.is_empty() {
+        Some("0".to_string())
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+/// Extracts all validated COSE signing certificate serials (normalized hex)
+/// across every manifest in the validated manifest store.
+fn collect_validated_serials_hex(reader: &Reader) -> Vec<String> {
+    let mut serials = Vec::new();
+    for manifest in reader.iter_manifests() {
+        if let Some(raw_serial) = manifest
+            .signature_info()
+            .and_then(|s| s.cert_serial_number.as_deref())
+        {
+            if let Some(hex_serial) = decimal_serial_to_hex(raw_serial) {
+                if !serials.contains(&hex_serial) {
+                    serials.push(hex_serial);
+                }
+            }
+        }
+    }
+    serials
 }
 
 fn manifest_has_assertion_label(manifest: &Manifest, label: &str) -> bool {
@@ -316,7 +362,16 @@ fn find_commitments_strict(reader: &Reader) -> Result<CaptureCommitments, LocusE
             return Ok(c);
         }
 
-        // For C2PA Update Manifests, look strictly at non-active ancestor manifests in the store.
+        // Strict lineage rule: if a parentOf ingredient exists (Edit manifest),
+        // NEVER fall back to an unrestricted scan of iter_manifests().
+        if has_parent_ingredient {
+            return Err(LocusError::InvalidManifest(
+                "missing org.locus.capture_commitments in validated parentOf lineage".to_string(),
+            ));
+        }
+
+        // For C2PA Update Manifests (no parentOf ingredient), look strictly at
+        // non-active ancestor manifests in the validated store.
         let active_label = active.label();
         for manifest in reader.iter_manifests() {
             if manifest.label() == active_label {
@@ -370,7 +425,17 @@ fn parse_u64_hex_field(s: &str) -> Result<u64, LocusError> {
 
 fn parse_fr_hex(s: &str) -> Result<Fr, LocusError> {
     let trimmed = s.trim().trim_start_matches("0x").trim_start_matches("0X");
-    let bytes = hex::decode(trimmed)
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(LocusError::InvalidProof(format!(
+            "invalid hex field element '{s}'"
+        )));
+    }
+    let padded_hex = if trimmed.len() % 2 == 1 {
+        format!("0{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let bytes = hex::decode(&padded_hex)
         .map_err(|e| LocusError::InvalidProof(format!("invalid hex field '{s}': {e}")))?;
     if bytes.is_empty() || bytes.len() > 32 {
         return Err(LocusError::InvalidProof(format!(
@@ -378,7 +443,20 @@ fn parse_fr_hex(s: &str) -> Result<Fr, LocusError> {
             bytes.len()
         )));
     }
-    Ok(Fr::from_be_bytes_mod_order(&bytes))
+    let mut be32 = [0u8; 32];
+    be32[32 - bytes.len()..].copy_from_slice(&bytes);
+    let bi = BigInteger256::new([
+        u64::from_be_bytes(be32[24..32].try_into().expect("8-byte slice")),
+        u64::from_be_bytes(be32[16..24].try_into().expect("8-byte slice")),
+        u64::from_be_bytes(be32[8..16].try_into().expect("8-byte slice")),
+        u64::from_be_bytes(be32[0..8].try_into().expect("8-byte slice")),
+    ]);
+    // Reject non-canonical field elements >= BN254 Fr scalar field modulus.
+    Fr::from_bigint(bi).ok_or_else(|| {
+        LocusError::InvalidProof(format!(
+            "non-canonical BN254 Fr element (exceeds modulus): '{s}'"
+        ))
+    })
 }
 
 fn validate_vk_pin(vk_hex: &str, pinned_sha256: &str, circuit: &str) -> Result<String, LocusError> {
@@ -547,29 +625,46 @@ pub fn prepare_verification_internal(
         }
     };
 
-    let validated_serial_hex = active
+    let validated_serials = collect_validated_serials_hex(&reader);
+    if validated_serials.is_empty() {
+        prepared.report.failures.push(
+            "missing validated COSE signing certificate serial number in manifest chain"
+                .to_string(),
+        );
+        return prepared;
+    }
+    let active_serial = active
         .signature_info()
         .and_then(|s| s.cert_serial_number.as_deref())
-        .and_then(decimal_serial_to_hex);
-    let effective_serial = validated_serial_hex
-        .clone()
-        .unwrap_or_else(|| commitments.cert_serial_hex.clone());
+        .and_then(decimal_serial_to_hex)
+        .unwrap_or_else(|| validated_serials[0].clone());
 
     prepared.report.tsa_status = commitments.tsa_status;
     prepared.report.parent_location_hash_hex =
         Some(commitments.location_commitment_sha256.clone());
     prepared.report.parent_tile_merkle_root = Some(commitments.tile_merkle_root.clone());
-    prepared.report.cert_serial_hex = Some(effective_serial.clone());
+    prepared.report.cert_serial_hex = Some(active_serial);
     prepared.tsa_timestamp_utc = commitments.tsa_timestamp_utc;
     prepared.device_captured_at_utc = Some(commitments.captured_at_utc);
 
-    if is_serial_revoked(&crl, &effective_serial)
-        || is_serial_revoked(&crl, &commitments.cert_serial_hex)
+    // Check EVERY validated signing certificate serial across the chain (active + ancestors),
+    // preventing a revoked parent capture key from hiding behind an unrevoked Edit/Update signer.
+    if let Some(revoked_serial) = validated_serials
+        .iter()
+        .find(|s| is_serial_revoked(&crl, s))
     {
+        prepared.report.cert_revoked = true;
+        prepared
+            .report
+            .failures
+            .push(format!("signing certificate {revoked_serial} is revoked"));
+        return prepared;
+    }
+    if is_serial_revoked(&crl, &commitments.cert_serial_hex) {
         prepared.report.cert_revoked = true;
         prepared.report.failures.push(format!(
             "signing certificate {} is revoked",
-            effective_serial
+            commitments.cert_serial_hex
         ));
         return prepared;
     }
@@ -578,6 +673,28 @@ pub fn prepare_verification_internal(
     let has_geo_label = manifest_has_assertion_label(active, ASSERTION_ZK_GEO_RADIUS);
     let has_edit_label = manifest_has_assertion_label(active, ASSERTION_ZK_PIXEL_EDIT);
     let has_raw_unredacted = store_has_unredacted_raw_location(&reader);
+    let has_parent_of = active
+        .ingredients()
+        .iter()
+        .any(|i| i.relationship() == &c2pa::Relationship::ParentOf);
+    // In C2PA v2, both Update and Edit manifests carry a parentOf ingredient.
+    // An Edit manifest modifies pixels and therefore binds a new `c2pa.hash.data`
+    // assertion (or `c2pa.hash.bmff.*` / `c2pa.edited`), whereas a metadata-only
+    // Update manifest does NOT introduce a new data hash assertion.
+    let has_new_pixel_hash = manifest_has_assertion_label(active, "c2pa.hash.data")
+        || manifest_has_assertion_label(active, "c2pa.hash.bmff");
+
+    // Pixel-modifying Edit manifests MUST carry a valid pixel_edit ZK proof.
+    // Note: real RFC 3161 sigTst validation (verify_timestamp_trust=true) will be
+    // enforced on rebase onto fix/phase-1-security when regenerated fixtures carry sigTst.
+    if has_parent_of && has_new_pixel_hash && !has_edit_label {
+        prepared.report.pixel_edit_proof_valid = Some(false);
+        prepared.report.failures.push(
+            "Edit manifest with parentOf ingredient and new pixel hash is missing required org.locus.zk.pixel_edit proof"
+                .to_string(),
+        );
+        return prepared;
+    }
 
     if has_geo_label {
         let geo = match active.find_assertion::<GeoRadiusAssertion>(ASSERTION_ZK_GEO_RADIUS) {
@@ -1028,6 +1145,33 @@ mod tests {
     #[test]
     fn exposes_package_version() {
         assert_eq!(verifier_version(), "0.1.0");
+    }
+
+    #[test]
+    fn decimal_serial_handles_160_bit_rfc5280_serials() {
+        // 2^159 + 0x123456 = 730750818665451459101842416358141509827966271488 + 1193046
+        let dec = "730750818665451459101842416358141509827967464534";
+        assert_eq!(
+            decimal_serial_to_hex(dec).as_deref(),
+            Some("8000000000000000000000000000000000123456")
+        );
+        assert_eq!(decimal_serial_to_hex("270544960").as_deref(), Some("10203040"));
+        assert_eq!(decimal_serial_to_hex("0").as_deref(), Some("0"));
+        assert_eq!(decimal_serial_to_hex("not-a-number"), None);
+    }
+
+    #[test]
+    fn parse_fr_hex_rejects_non_canonical_modulus_values() {
+        // BN254 Fr scalar field modulus
+        let modulus = "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001";
+        let modulus_plus_one =
+            "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000002";
+        let max_valid = "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000";
+        assert!(parse_fr_hex(modulus).is_err());
+        assert!(parse_fr_hex(modulus_plus_one).is_err());
+        assert!(parse_fr_hex(max_valid).is_ok());
+        assert!(parse_fr_hex("0x0").is_ok());
+        assert!(parse_fr_hex("0x").is_err());
     }
 
     #[test]
