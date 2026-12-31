@@ -6,5 +6,42 @@ license.workspace = true
 repository.workspace = true
 description = "Stateless off-device hardware attestation verifier and short-lived X.509 C2PA cert issuer."
 
+[lib]
+name = "attest_ca"
+path = "src/lib.rs"
+
+[[bin]]
+name = "attest-ca"
+path = "src/main.rs"
+
 [dependencies]
 locus-core = { path = "../../crates/locus-core" }
+
+asn1-rs = "0.7"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+ciborium = "0.2"
+der = { version = "0.7", features = ["alloc", "derive", "oid", "std"] }
+hex = "0.4"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem", "arithmetic"] }
+rand = "0.8"
+rcgen = { version = "0.13", features = ["crypto", "pem", "ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring", "time", "migrate", "macros"] }
+subtle = "2.6"
+thiserror = "2"
+time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+x509-parser = { version = "0.18", features = ["verify"] }
+
+[dev-dependencies]
+c2pa = { version = "0.92", default-features = false, features = ["rust_native_crypto"] }
+http-body-util = "0.1"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+locus-core = { path = "../../crates/locus-core", features = ["test-pki"] }
+tower = { version = "0.5", features = ["util"] }
